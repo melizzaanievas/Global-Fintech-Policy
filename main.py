@@ -21,6 +21,7 @@ DYNAMIC_NEWS_PATCH = '''
 import re
 import unicodedata
 import urllib.parse
+from datetime import time as dt_time
 from datetime import timezone
 
 try:
@@ -70,6 +71,35 @@ REGULATORY_RSS_FEEDS = {
     "Australia": "https://asic.gov.au/about-asic/news-centre/rss/",
     "ASIC": "https://asic.gov.au/about-asic/news-centre/rss/",
 }
+
+
+HKT = timezone(timedelta(hours=8))
+
+
+def get_refresh_window_key():
+    """Deterministic twice-daily HKT (UTC+8) refresh bucket for cache invalidation."""
+    now = datetime.now(HKT)
+    current_time = now.time()
+    if current_time < dt_time(8, 30):
+        bucket_date = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+        return (
+            f"{bucket_date}-PM",
+            "End-of-Day Briefing (17:30 HKT)",
+            now.strftime("%d %b %Y %H:%M HKT"),
+        )
+    if current_time < dt_time(17, 30):
+        bucket_date = now.strftime("%Y-%m-%d")
+        return (
+            f"{bucket_date}-AM",
+            "Morning Briefing (08:30 HKT)",
+            now.strftime("%d %b %Y %H:%M HKT"),
+        )
+    bucket_date = now.strftime("%Y-%m-%d")
+    return (
+        f"{bucket_date}-PM",
+        "End-of-Day Briefing (17:30 HKT)",
+        now.strftime("%d %b %Y %H:%M HKT"),
+    )
 
 
 def _news_fallback(row):
@@ -166,9 +196,9 @@ def _google_news_rss_url(query):
     )
 
 
-@st.cache_data(ttl=3600)
-def get_weekly_jurisdiction_news(jurisdiction_name, df_row=None):
-    """Return 1-5 articles for a jurisdiction, prioritising the last 7 days of live RSS."""
+@st.cache_data(ttl=43200)
+def get_weekly_jurisdiction_news(jurisdiction_name, window_key, df_row=None):
+    """Return 1-5 articles for a jurisdiction; window_key buckets the cache per HKT refresh."""
     jurisdiction = str(jurisdiction_name or "").strip()
     row = df_row if isinstance(df_row, dict) else {}
     search_terms = JURISDICTION_ALIASES.get(jurisdiction, jurisdiction)
@@ -387,6 +417,23 @@ def build_regional_brief(jurisdiction, df_row, articles):
         "permitted": permitted,
         "not_permitted": not_permitted,
     }
+
+
+@st.cache_data(ttl=43200)
+def synthesize_weekly_brief(jurisdiction_name, window_key, news_items, x_items, df_row=None):
+    """Cached weekly brief synthesis; window_key buckets the cache per HKT refresh.
+
+    Serves the weekly Gemini synthesis window: when a Gemini API key is
+    configured this seam can delegate to the model; for now it deterministically
+    synthesizes the brief from the live news (and X/Twitter) items.
+    """
+    articles = list(news_items or []) + list(x_items or [])
+    return build_regional_brief(jurisdiction_name, df_row, articles)
+
+
+# Public aliases so sidebar controls can clear the cache via globals()
+get_weekly_regional_news = get_weekly_jurisdiction_news
+synthesize_weekly_brief_cache = synthesize_weekly_brief
 
 
 PDF_WATERMARK_TEXT = "COMPILED FROM GLOBAL FINTECH POLICY DASHBOARD"
@@ -669,6 +716,31 @@ with col_title:
         if sidebar_insertions == 0:
             raise RuntimeError("Could not locate the sidebar filter block to prepend the executive header")
 
+    if "Force Refresh News" not in source:
+        source, refresh_insertions = insert_before_pattern(
+            source,
+            r"""^\s*with\s+st\.sidebar\.expander\(\s*['"]🔎 Filter Intelligence['"]\s*,\s*expanded\s*=\s*True\s*\)\s*:$""",
+            """st.sidebar.caption(
+    "News briefings refresh automatically at 08:30 and 17:30 Hong Kong Time."
+)
+if st.sidebar.button(
+    "🔄 Force Refresh News",
+    help="Clear the cached RSS news and weekly brief synthesis, then reload now.",
+):
+    for _cached_fn_name in (
+        "get_weekly_jurisdiction_news",
+        "get_weekly_regional_news",
+        "synthesize_weekly_brief",
+        "synthesize_weekly_brief_cache",
+    ):
+        _cached_fn = globals().get(_cached_fn_name)
+        if hasattr(_cached_fn, "clear"):
+            _cached_fn.clear()
+    st.rerun()""",
+        )
+        if refresh_insertions == 0:
+            raise RuntimeError("Could not locate the sidebar filter block to prepend the refresh control")
+
     legacy_render = '''            regional_news_title, regional_news_url = jurisdiction_update(jur["name"])
             update_link = (
                 f"[{regional_news_title}]({regional_news_url})"
@@ -679,11 +751,14 @@ with col_title:
                 f"- **Latest regional fintech update — reviewed {regional_review_date}:** "
                 f"{update_link}"
             )'''
-    dynamic_render = '''            weekly_items = get_weekly_jurisdiction_news(jur["name"], jur)
-            regional_brief = build_regional_brief(jur["name"], jur, weekly_items)
+    dynamic_render = '''            refresh_window_key, refresh_window_label, refresh_timestamp = get_refresh_window_key()
+            weekly_items = get_weekly_jurisdiction_news(jur["name"], refresh_window_key, jur)
+            regional_brief = synthesize_weekly_brief(
+                jur["name"], refresh_window_key, weekly_items, [], jur
+            )
             st.markdown(
                 f"**Latest regional fintech update — reviewed {regional_review_date}** "
-                f"· {len(weekly_items)} live source(s), last 7 days"
+                f"· {refresh_window_label} · {len(weekly_items)} live source(s), last 7 days"
             )
             with st.expander(
                 f"📰 Live Weekly Sources ({len(weekly_items)} verified links)",
