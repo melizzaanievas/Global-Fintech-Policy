@@ -1,82 +1,94 @@
-# 🏛️ Global Fintech Regulatory & Macroeconomic Intelligence Matrix
+# Global Fintech Regulatory & Macroeconomic Intelligence Matrix
 
-Developed and maintained by **Melizza Anievas**  
-* Global FinTech Policy & Geopolitical Macro Strategy Advisor | Co-Founder, Women in Web3 Hong Kong
+Interactive Streamlit dashboard for comparing digital-asset policy, fintech readiness, regulatory developments, and macroeconomic implications across global jurisdictions.
 
-  
-✍️ **Read Long-Form Briefings on Substack:** [Rule of Innovation](https://substack.com)  
-💼 **Consulting Enquiries:** Connect via [LinkedIn](https://linkedin.com)
+**Live dashboard:** [global-fintech-policy.streamlit.app](https://global-fintech-policy-4sm3hqbkqbptrbkp2gtgat.streamlit.app/)
 
----
+## What the dashboard provides
 
-## 🌐 Live Platform
-👉 **Explore the Interactive Live Dashboard Here:** [Click Here For Live Dashboard](https://global-fintech-policy-4sm3hqbkqbptrbkp2gtgat.streamlit.app/)
-*(Hosted entirely on a secure, zero-cost public tier. Please allow a few seconds for the cloud container to initialize on first boot.)*
+- **Regional Fintech Intelligence** across APAC, the United States, the United Kingdom, the European Union, LATAM, MENA, and Africa.
+- **FinTech Friendliness Index** with a ranked leaderboard, radar comparison, and 10-year trajectory view.
+- **FinTech Readiness vs. Friendliness Matrix** for comparing market conditions across jurisdictions.
+- **Integrated Analytical Timeline** with a five-year, zoomable view of policy and market events, category filters, and an event log.
+- **Geopolitical Policy & Projected Revenue Matrix** covering policy shifts, geopolitical context, projected macro impact, and industry opportunity.
+- **Cross-Regional Cooperation Framework** outlining proposed collaboration mechanisms and relevant precedents.
+- **Researcher Portal** for submitting policy updates and index scores. Valid submissions are stored as `Pending Review`; only approved records are used as live dashboard intelligence.
+- **Jurisdiction-specific updates** sourced from official regulator RSS feeds where available, with a Google News RSS fallback and row-level fallback text when external feeds are unavailable.
 
----
+The index is an analytical research tool. Scores and projections are model inputs, not legal, compliance, investment, or financial advice.
 
-## 📊 Executive Overview
-This platform serves as an institutional-grade data engineering product designed for cross-border strategy officers, macro researchers, and digital asset asset managers. It moves beyond static legal whitepapers by translating qualitative global legislative shifts into quantifiable macroeconomic indices. 
+## Data and fallback behavior
 
-The interactive workspace correlates regulatory volatility with infrastructure velocity metrics and regional investment readiness, offering a singular terminal for global market benchmarking.
+The app reads policy and index records from Airtable when its connection is configured. If Airtable is unavailable or not configured, it displays the versioned research baseline bundled in `external_baseline.py`; submissions remain disabled until a working Airtable connection is available.
 
-### Key Analytical Pillars
-* **The Matrix Index & Leaderboard:** Structured benchmarking layouts mapping global crypto jurisdictions (including Hong Kong SFC, UAE VARA, Singapore MAS, and European Union MiCA) across critical market vectors.
-* **Horizontal Stacked Performance Engine:** Custom Plotly implementations aggregating individual scores into a unified global matrix view, letting users break down institutional variables (e.g., tax frameworks vs. sandbox processing times) instantly.
-* **Global Radar Efficiency Grid:** High-contrast multi-axis radar visualizations built to identify regional structural outliers and evaluate absolute policy friendliness.
-* **Crowdsourced Researcher Pipeline:** A token-authenticated data ingest engine running an asynchronous validation gate, enabling vetted public researchers to submit real-time updates directly to our production server.
+The current Streamlit entry point is `main.py`. It bootstraps the dashboard source from a pinned repository revision and applies the dynamic jurisdiction-news patch before starting the app. Running locally therefore requires outbound HTTPS access.
 
----
+## Local setup
 
-## 🛠️ Architecture & Technical Stack
+### 1. Clone the repository
 
-The entire ecosystem is engineered using a robust, highly modular open-source stack designed to maximize data persistence and layout speed without incurring infrastructure hosting fees.
-
-Streamlit Web App Frontend `(`Secure API Transport over HTTPS`)`
-Airtable Cloud Relational Database - \`[`Strict Schema Design; Moderation Engine Gateway ('Pending' Status)`]`
-
-* **Frontend Engine:** `Streamlit` framework deploying custom HTML/CSS wrappers for high-density, responsive, terminal-style components.
-* **Data Visualization:** `Plotly Express` and `Plotly Graph Objects` handling dynamic, theme-responsive multi-layered time-series and polar coordinate vectors.
-* **Database Infrastructure:** Cloud-hosted relational data structure deployed via `Airtable REST API`, protected cleanly via environment-injected TOML tokens.
-* **Input Validation Layer:** Custom programmatic gate handling error traps and structural filtering to keep public submissions free from code injection or schema corruption.
-
----
-
-## ⚙️ Repository Setup & Local Deployment
-
-To run a clone of this macro environment locally on your workstation for private analytical workflows:
-
-### 1. Clone the Files
 ```bash
-git clone https://github.com
+git clone https://github.com/melizzaanievas/Global-Fintech-Policy.git
 cd Global-Fintech-Policy
 ```
 
-### 2. Install Package Dependencies
-Ensure your Python environment reads the production configuration profile:
+### 2. Install dependencies
+
+Use Python 3.11+ and install the pinned runtime dependencies:
+
 ```bash
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 ```
 
-### 3. Initialize Local Server & Secrets Configuration
-Create a `.streamlit/secrets.toml` file in your root workspace and input your encrypted infrastructure tokens:
+### 3. Configure Streamlit secrets
+
+Create `.streamlit/secrets.toml` for Airtable-backed reads and researcher submissions:
+
 ```toml
-AIRTABLE_TOKEN = "your_private_personal_access_token"
+AIRTABLE_TOKEN = "your_personal_access_token"
 AIRTABLE_BASE_ID = "your_base_id"
 AIRTABLE_TABLE_NAME = "your_table_id_or_name"
+AIRTABLE_VIEW_ID = "your_view_id"
+AIRTABLE_INDEX_TABLE = "your_index_table_id_or_name"
 ```
 
-### 4. Execute the App Runtime
+`AIRTABLE_TABLE_NAME`, `AIRTABLE_VIEW_ID`, and `AIRTABLE_INDEX_TABLE` are optional. Without `AIRTABLE_TOKEN` and `AIRTABLE_BASE_ID`, the app uses the bundled baseline and disables submissions. Never commit `.streamlit/secrets.toml` or expose the Airtable token.
+
+### 4. Start Streamlit
+
 ```bash
 streamlit run main.py
 ```
 
----
+## Runtime dependencies
 
-## 📥 Research Contributions & Platform Governance
-This index runs a strict, two-tier governance model. When field researchers propose an addition via the frontend **Researcher Portal**, data entries are automatically marked with a `Pending Review` status wrapper. Entries are programmatically parsed for sourcing URLs and official gazette links to enforce rigorous verifiable research standards. 
+The app uses:
 
-*Only upon manual administrative approval will the index re-weight the global charts, protecting the dataset from manipulation.*
+- Streamlit for the dashboard UI
+- Pandas and NumPy for normalization and scoring data
+- Plotly for interactive charts
+- Requests for Airtable and external feed requests
+- Feedparser for RSS parsing
+- `legacy-cgi` on Python 3.13+ for compatibility with dependencies that still import `cgi`
 
----
-*Disclaimer: The analytical indices and macroeconomic trajectory projections hosted on this dashboard are strictly for informational and academic purposes. They do not constitute formal legal, corporate compliance, or financial asset allocation advice.*
+See [`requirements.txt`](requirements.txt) for exact versions.
+
+## Researcher Portal governance
+
+The Researcher Portal collects jurisdiction metadata, source links, qualitative macro context, projected revenue, and six 1–10 scoring dimensions:
+
+- Volatility impact
+- Regulatory clarity
+- Sandbox speed
+- Licensing friction
+- Tax incentives
+- Institutional banking access
+
+A jurisdiction, legislative update, and source URL are required. Submissions are written to the policy and index data stores with `Status = Pending Review`; reviewers must approve them before they influence the dashboard.
+
+## Maintainer
+
+Developed and maintained by **Melizza Anievas, LLB**, Global FinTech Policy & Geopolitical Macro Advisor and Co-Founder, Women in Web3 Hong Kong.
+
+- [LinkedIn](https://www.linkedin.com/in/melizza-anievas/)
+- [Rule of Innovation on Substack](https://ruleofinnovation.substack.com/)
