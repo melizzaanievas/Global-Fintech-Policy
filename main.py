@@ -118,6 +118,18 @@ def _parse_feed_entries(rss_url):
         return []
 
 
+def _split_title_publisher(raw_title):
+    """Split 'Headline - Publisher' into a clean title and a publisher metadata tag."""
+    title = str(raw_title or "").strip()
+    publisher = ""
+    if " - " in title:
+        head, _, tail = title.rpartition(" - ")
+        if head.strip() and tail.strip() and len(tail.strip()) <= 60:
+            title = head.strip()
+            publisher = tail.strip()
+    return title, publisher
+
+
 def _entries_to_articles(entries, max_articles=5, since=None):
     """Normalize RSS entries to article dicts, optionally filtered to a cutoff."""
     articles = []
@@ -126,7 +138,7 @@ def _entries_to_articles(entries, max_articles=5, since=None):
         if since is not None:
             if published_dt is None or published_dt < since:
                 continue
-        title = str(entry.get("title") or "").strip()
+        title, publisher = _split_title_publisher(entry.get("title"))
         link = str(entry.get("link") or "").strip()
         published = (
             published_dt.strftime("%d %b %Y")
@@ -134,7 +146,14 @@ def _entries_to_articles(entries, max_articles=5, since=None):
             else str(entry.get("published") or entry.get("updated") or "").strip()
         )
         if title and link:
-            articles.append({"title": title, "link": link, "published": published})
+            articles.append(
+                {
+                    "title": title,
+                    "link": link,
+                    "published": published,
+                    "publisher": publisher,
+                }
+            )
         if len(articles) >= max_articles:
             break
     return articles
@@ -162,8 +181,11 @@ def get_weekly_jurisdiction_news(jurisdiction_name, df_row=None):
         if articles:
             return articles
 
-    # b. Google News RSS with jurisdiction aliases, restricted to the last 7 days
-    weekly_query = f"({search_terms}) (fintech OR crypto OR digital asset OR regulation) when:7d"
+    # b. Google News RSS anchored to the jurisdiction, restricted to the last 7 days
+    weekly_query = (
+        f'"{jurisdiction}" ({search_terms}) '
+        "(fintech OR stablecoin OR licensing OR regulation OR VASP) when:7d"
+    )
     articles = _entries_to_articles(
         _parse_feed_entries(_google_news_rss_url(weekly_query)), since=cutoff
     )
@@ -179,15 +201,117 @@ def get_weekly_jurisdiction_news(jurisdiction_name, df_row=None):
     # Final safety net (never the primary source): static row content
     headline, link = _news_fallback(row)
     link = link if str(link).startswith("http") else ""
-    return [{"title": headline, "link": link, "published": ""}]
+    return [{"title": headline, "link": link, "published": "", "publisher": ""}]
+
+
+def _use_case_scenario(jurisdiction, band):
+    """Return (scenario, permitted, not_permitted) for the named jurisdiction."""
+    n = str(jurisdiction or "").lower()
+    if "hong kong" in n or "hkma" in n or "sfc" in n:
+        return (
+            "A licensed SFC virtual-asset trading platform (or HKMA stablecoin "
+            "sandbox participant) issues an institutional, HKD-pegged settlement "
+            "token for professional-investor settlement in Hong Kong.",
+            "Onboarding institutional and professional investors under SFC AML "
+            "and custody rules, and testing reserve attestations and redemption "
+            "flows inside the HKMA stablecoin sandbox.",
+            "Offering unapproved yield-bearing stablecoin products, or marketing "
+            "unlicensed offshore tokens to Hong Kong retail investors.",
+        )
+    if "singapore" in n or n.startswith("mas"):
+        return (
+            "A MAS-licensed Major Payment Institution offering digital payment "
+            "token services launches a SGD-pegged settlement token pilot with a "
+            "Project Guardian bank partner.",
+            "Serving accredited and institutional investors under the Payment "
+            "Services Act with MAS-compliant custody, and running tokenised "
+            "asset pilots under Project Guardian.",
+            "Marketing DPT services to the Singapore retail public, or offering "
+            "unapproved leveraged crypto products.",
+        )
+    if "uae" in n or "dubai" in n or "abu dhabi" in n or "vara" in n or "difc" in n:
+        return (
+            "A VARA-licensed VASP in Dubai launches a dirham-referenced "
+            "settlement token for institutional clients, coordinating with the "
+            "ADGM and DIFC regimes.",
+            "Operating exchange, custody, and broker-dealer activities under a "
+            "full VARA licence for qualified and institutional investors.",
+            "Marketing virtual-asset services to the Dubai retail market "
+            "without a VARA licence, or issuing unapproved fiat-referenced "
+            "tokens outside CBUAE payment-token rules.",
+        )
+    if "fca" in n or "united kingdom" in n or "hm treasury" in n or "england" in n or "channel islands" in n:
+        return (
+            "An FCA-registered cryptoasset firm pilots a sterling stablecoin "
+            "for wholesale settlement under the FCA / Bank of England regime.",
+            "Serving professional clients under FCA registration and the "
+            "financial-promotions regime, and testing issuance inside the BoE "
+            "and FCA Digital Securities Sandbox.",
+            "Promoting cryptoassets to UK retail consumers without an "
+            "FCA-approved financial promotion, or offering crypto derivatives "
+            "to retail clients.",
+        )
+    if "sec" in n or "cftc" in n or "nydfs" in n or "new york" in n or "wyoming" in n or "texas" in n or "florida" in n or "united states" in n or "federal" in n:
+        return (
+            "A federally chartered trust bank or state-licensed money "
+            "transmitter launches an institutional tokenised-deposit and "
+            "custody offering under SEC/CFTC market-structure rules.",
+            "Providing qualified custody for digital-asset securities and "
+            "operating registered securities offerings or CFTC-regulated "
+            "commodity products.",
+            "Offering unregistered securities-like yield products to retail "
+            "investors, or commingling customer assets outside "
+            "qualified-custody rules.",
+        )
+    if "mica" in n or "european union" in n or "germany" in n or "france" in n or "lithuania" in n or "malta" in n:
+        return (
+            "A MiCA-authorised CASP passports an e-money-token issuance and "
+            "custody service from its home member state across the EU.",
+            "Passporting authorised CASP services EU-wide under MiCA, and "
+            "issuing e-money tokens with an EMI licence and full reserve "
+            "backing.",
+            "Issuing asset-referenced tokens without EBA authorisation, or "
+            "serving EU clients from an unauthorised offshore entity through "
+            "reverse-solicitation abuse.",
+        )
+    name = str(jurisdiction or "this jurisdiction").strip() or "this jurisdiction"
+    if band == "HIGH":
+        return (
+            f"A licensed fintech or virtual-asset firm in {name} launches an "
+            "institutional tokenised settlement product under the local "
+            "supervisory regime.",
+            "Operating under the relevant licence or registration, onboarding "
+            "institutional clients with full AML/KYC controls, and engaging "
+            "the supervisor's sandbox or guidance channels.",
+            "Offering unlicensed yield or lending products, or marketing "
+            "unapproved offshore tokens to local retail investors.",
+        )
+    if band == "MID":
+        return (
+            f"A cross-border payments or digital-asset firm enters {name} "
+            "through a supervised pilot while the framework is finalised.",
+            "Running regulator-supervised pilots, serving institutional "
+            "clients within the licensed perimeter, and pre-filing licence "
+            "applications as rules crystallise.",
+            "Scaling retail-facing products ahead of final rules, or "
+            "operating activities that require a licence not yet granted.",
+        )
+    return (
+        f"An institutional infrastructure provider scopes {name} strictly "
+        "for a wholesale or sandbox engagement.",
+        "Participating in regulator-run sandboxes or wholesale pilots with "
+        "explicit supervisory approval.",
+        "Any unlicensed retail-facing offering, or activities the regulator "
+        "has explicitly restricted or prohibited.",
+    )
 
 
 def build_regional_brief(jurisdiction, df_row, articles):
     """Derive the structured 4-part brief from row data and live RSS takeaways."""
     row = df_row if isinstance(df_row, dict) else {}
     name = str(jurisdiction or "this jurisdiction").strip() or "this jurisdiction"
-    framework = str(row.get("framework") or "").strip() or (
-        "the prevailing fintech regulatory framework continues to evolve"
+    framework = str(row.get("framework") or "").strip().rstrip(".") or (
+        "The prevailing fintech regulatory framework continues to evolve"
     )
     try:
         score = float(row.get("score"))
@@ -198,75 +322,70 @@ def build_regional_brief(jurisdiction, df_row, articles):
     except Exception:
         band = None
 
-    headlines = [str(a.get("title") or "").strip() for a in articles if a.get("title")]
-    top_headline = headlines[0] if headlines else "no live headlines were retrieved this week"
-    supporting = "; ".join(headlines[1:3])
-
-    key_insight = (
-        f"Core regulatory shift: {framework} "
-        f"This week's live RSS takeaway: {top_headline}."
-    )
-    if supporting:
-        key_insight += f" Related coverage: {supporting}."
+    top = next((a for a in articles if a.get("title")), None)
+    if top:
+        meta_tag = f" ({top['publisher']})" if top.get("publisher") else ""
+        quoted_title = '"' + str(top["title"]) + '"'
+        takeaway = (
+            f"This week's live coverage is led by {quoted_title}{meta_tag}, "
+            f"signalling active supervisory momentum in {name}."
+        )
+    else:
+        takeaway = (
+            "No live headlines were retrieved this week, so the framework "
+            "position below remains the primary reference point."
+        )
+    key_insight = f"{framework}. {takeaway}"
 
     if band == "HIGH":
         main_opportunity = (
-            f"{name} offers a comparatively clear market-access and licensing route "
-            f"({score:g}/10), giving licensed institutions a first-mover path into "
+            f"{name} offers a comparatively clear market-access and licensing "
+            "route, giving licensed institutions a first-mover path into "
             "regulated digital-asset, tokenisation, and payment services while "
             "supervisors actively refine the framework."
         )
         main_limitations = (
-            "Compliance expectations are high: licensing timelines, capital and custody "
-            "standards, and supervisory scrutiny can be demanding, and rule changes "
-            "tracked in the live headlines above may tighten obligations with limited "
-            "transition windows."
-        )
-        hypothetical_use_case = (
-            f"A mid-sized exchange or fintech obtains the relevant {name} licence, "
-            "onboards institutional clients under the supervised regime, and pilots a "
-            "tokenised product through the regulator's sandbox or guidance channel, using "
-            "this week's RSS updates to track evolving conditions."
+            "Compliance expectations are high: licensing timelines, capital and "
+            "custody standards, and supervisory scrutiny can be demanding, and "
+            "rule changes tracked in the live coverage above may tighten "
+            "obligations with limited transition windows."
         )
     elif band == "MID":
         main_opportunity = (
-            f"{name} presents a workable but developing market-access route ({score:g}/10): "
-            "firms that engage supervisors early on licensing or sandbox pathways can "
-            "secure positioning before the framework fully matures, as signalled by the "
-            "live policy coverage above."
+            f"{name} presents a workable but developing market-access route. "
+            "Firms that engage supervisors early on licensing or sandbox "
+            "pathways can secure positioning before the framework fully "
+            "matures, as signalled by the live policy coverage above."
         )
         main_limitations = (
-            "Framework ambiguity, phased implementation, and overlapping supervisory "
-            "mandates create compliance friction; enforcement posture can shift quickly, "
-            "and some activities may remain restricted or require case-by-case approval."
-        )
-        hypothetical_use_case = (
-            f"A cross-border payments firm enters {name} via a supervised pilot or "
-            "limited licence, restricts higher-risk products until rules are finalised, "
-            "and monitors the weekly RSS feed to time its full licence application."
+            "Framework ambiguity, phased implementation, and overlapping "
+            "supervisory mandates create compliance friction. Enforcement "
+            "posture can shift quickly, and some activities may remain "
+            "restricted or require case-by-case approval."
         )
     else:
         main_opportunity = (
-            f"Opportunity in {name} is concentrated in narrow, supervised niches: "
-            "institutional infrastructure, wholesale pilots, or regulator-led sandbox "
-            "programmes, where early engagement can shape forthcoming rules."
+            f"Opportunity in {name} is concentrated in narrow, supervised "
+            "niches: institutional infrastructure, wholesale pilots, or "
+            "regulator-led sandbox programmes, where early engagement can "
+            "shape forthcoming rules."
         )
         main_limitations = (
-            "Material regulatory or market-access friction applies: restrictions, "
-            "enforcement risk, or outright prohibitions may limit retail-facing activity, "
-            "and non-compliance exposure is significant."
+            "Material regulatory or market-access friction applies: "
+            "restrictions, enforcement risk, or outright prohibitions may "
+            "limit retail-facing activity, and non-compliance exposure is "
+            "significant."
         )
-        hypothetical_use_case = (
-            f"An institutional infrastructure provider scopes {name} strictly for a "
-            "wholesale or sandbox pilot, ring-fences retail exposure elsewhere, and uses "
-            "the weekly RSS brief to detect any easing of restrictions."
-        )
+
+    scenario, permitted, not_permitted = _use_case_scenario(name, band)
 
     return {
         "key_insight": key_insight,
         "main_opportunity": main_opportunity,
         "main_limitations": main_limitations,
-        "hypothetical_use_case": hypothetical_use_case,
+        "scenario": scenario,
+        "permitted": permitted,
+        "not_permitted": not_permitted,
     }
 
 
@@ -279,11 +398,11 @@ PDF_LINKEDIN_URL = "https://www.linkedin.com/in/melizza-anievas"
 
 
 def _latin1_safe(text):
-    """Sanitize Unicode text so fpdf2 core fonts never hit an encoding crash."""
+    """Sanitize Unicode text to the fpdf2 core-font charset (cp1252 superset of latin-1)."""
     if text is None:
         return ""
     normalized = unicodedata.normalize("NFKC", str(text))
-    return normalized.encode("latin-1", "replace").decode("latin-1")
+    return normalized.encode("cp1252", "replace").decode("cp1252")
 
 
 if FPDF is not None:
@@ -292,15 +411,15 @@ if FPDF is not None:
         """Multi-page PDF that stamps a watermark and running footer on every page."""
 
         def header(self):
-            self.set_font("helvetica", "B", 9)
-            self.set_text_color(210, 210, 210)
+            self.set_font("helvetica", "B", 24)
+            self.set_text_color(238, 242, 246)
             try:
-                with self.rotation(45, self.w / 2, self.h / 2):
-                    self.set_xy(self.w / 2 - 70, self.h / 2)
-                    self.cell(140, 8, _latin1_safe(PDF_WATERMARK_TEXT), align="C")
+                with self.rotation(35, 35, 155):
+                    self.set_xy(35, 155)
+                    self.cell(0, 10, _latin1_safe(PDF_WATERMARK_TEXT))
             except Exception:
-                self.set_xy(self.w - 100, 6)
-                self.cell(94, 6, _latin1_safe(PDF_WATERMARK_TEXT), align="R")
+                self.set_xy(35, 155)
+                self.cell(0, 10, _latin1_safe(PDF_WATERMARK_TEXT))
             self.set_text_color(0, 0, 0)
             self.set_xy(self.l_margin, self.t_margin)
 
@@ -317,12 +436,32 @@ else:
     RegionalBriefPDF = None
 
 
+def _pdf_callout(pdf, heading, body, fill_rgb, border_rgb, title_rgb):
+    """Render one bordered, filled callout box (heading band + body)."""
+    pdf.set_fill_color(*fill_rgb)
+    pdf.set_draw_color(*border_rgb)
+    pdf.set_font("helvetica", "B", 11)
+    pdf.set_text_color(*title_rgb)
+    pdf.multi_cell(
+        0, 7, _latin1_safe(heading),
+        border="LTR", fill=True, new_x="LMARGIN", new_y="NEXT",
+    )
+    pdf.set_font("helvetica", "", 10)
+    pdf.set_text_color(51, 65, 85)
+    pdf.multi_cell(
+        0, 5, _latin1_safe(body),
+        border="LBR", fill=True, new_x="LMARGIN", new_y="NEXT",
+    )
+    pdf.ln(3)
+
+
 def build_regional_brief_pdf(jurisdiction, df_row, articles, brief, review_date):
     """Render the weekly regional brief as a watermarked, multi-page PDF."""
     if RegionalBriefPDF is None:
         return None
     try:
         pdf = RegionalBriefPDF(orientation="P", unit="mm", format="A4")
+        pdf.core_fonts_encoding = "cp1252"
         pdf.set_margins(15, 15, 15)
         pdf.set_auto_page_break(auto=True, margin=22)
         pdf.add_page()
@@ -347,32 +486,36 @@ def build_regional_brief_pdf(jurisdiction, df_row, articles, brief, review_date)
         pdf.set_font("helvetica", "", 9)
         for article in articles:
             published = str(article.get("published") or "").strip()
-            line = f"- {article.get('title')}"
-            if published:
-                line += f" ({published})"
-            pdf.set_text_color(15, 23, 42)
-            pdf.multi_cell(0, 5, _latin1_safe(line), new_x="LMARGIN", new_y="NEXT")
+            publisher = str(article.get("publisher") or "").strip()
+            meta = " · ".join(tag for tag in (published, publisher) if tag)
+            line = f"• {article.get('title')}"
+            if meta:
+                line += f" ({meta})"
             link = str(article.get("link") or "").strip()
-            if link.startswith("http"):
-                pdf.set_text_color(37, 99, 235)
-                pdf.multi_cell(
-                    0, 5, _latin1_safe(link), link=link, new_x="LMARGIN", new_y="NEXT"
-                )
+            pdf.set_text_color(37, 99, 235)
+            pdf.multi_cell(
+                0, 5, _latin1_safe(line),
+                link=link if link.startswith("http") else None,
+                new_x="LMARGIN", new_y="NEXT",
+            )
         pdf.ln(2)
 
-        for heading, body in (
-            ("Key Insight", brief["key_insight"]),
-            ("Main Opportunity", brief["main_opportunity"]),
-            ("Main Limitations / Threats / Warnings", brief["main_limitations"]),
-            ("Hypothetical Use Case", brief["hypothetical_use_case"]),
+        use_case_body = (
+            f"Scenario: {brief['scenario']}\\n"
+            f"Permitted (Green Light): {brief['permitted']}\\n"
+            f"Not Permitted (Red Line): {brief['not_permitted']}"
+        )
+        for heading, body, fill_rgb, border_rgb, title_rgb in (
+            ("Key Insight", brief["key_insight"],
+             (241, 245, 249), (226, 232, 240), (15, 23, 42)),
+            ("Main Opportunity", brief["main_opportunity"],
+             (240, 253, 244), (187, 247, 208), (22, 101, 52)),
+            ("Main Limitations / Threats / Warnings", brief["main_limitations"],
+             (254, 242, 242), (254, 202, 202), (153, 27, 27)),
+            ("Hypothetical Use Case — Permitted vs. Not Permitted", use_case_body,
+             (238, 242, 255), (199, 210, 254), (55, 48, 163)),
         ):
-            pdf.set_font("helvetica", "B", 11)
-            pdf.set_text_color(15, 23, 42)
-            pdf.multi_cell(0, 6, _latin1_safe(heading), new_x="LMARGIN", new_y="NEXT")
-            pdf.set_font("helvetica", "", 10)
-            pdf.set_text_color(51, 65, 85)
-            pdf.multi_cell(0, 5, _latin1_safe(body), new_x="LMARGIN", new_y="NEXT")
-            pdf.ln(2)
+            _pdf_callout(pdf, heading, body, fill_rgb, border_rgb, title_rgb)
 
         return bytes(pdf.output())
     except Exception:
@@ -548,14 +691,21 @@ with col_title:
             ):
                 for weekly_article in weekly_items:
                     article_link = str(weekly_article.get("link") or "").strip()
-                    article_date = str(weekly_article.get("published") or "").strip()
-                    date_suffix = f" · {article_date}" if article_date else ""
+                    meta_tags = [
+                        tag
+                        for tag in (
+                            str(weekly_article.get("published") or "").strip(),
+                            str(weekly_article.get("publisher") or "").strip(),
+                        )
+                        if tag
+                    ]
+                    meta_suffix = f" · {' · '.join(meta_tags)}" if meta_tags else ""
                     if article_link.startswith("http"):
                         st.markdown(
-                            f"- [{weekly_article['title']}]({article_link}){date_suffix}"
+                            f"- [{weekly_article['title']}]({article_link}){meta_suffix}"
                         )
                     else:
-                        st.markdown(f"- {weekly_article['title']}{date_suffix}")
+                        st.markdown(f"- {weekly_article['title']}{meta_suffix}")
             st.markdown(
                 f"<div class='brief-insight-card'>"
                 f"<div class='brief-card-title'>💡 Key Insight</div>"
@@ -572,8 +722,12 @@ with col_title:
                 f"</div>"
                 f"</div>"
                 f"<div class='brief-usecase-card'>"
-                f"<div class='brief-card-title'>🧪 Hypothetical Use Case</div>"
-                f"<div class='brief-card-body'>{escape(regional_brief['hypothetical_use_case'])}</div>"
+                f"<div class='brief-card-title'>🧪 Hypothetical Use Case — Permitted vs. Not Permitted</div>"
+                f"<div class='brief-card-body'>"
+                f"<b>Scenario:</b> {escape(regional_brief['scenario'])}<br>"
+                f"<b>Permitted (Green Light):</b> {escape(regional_brief['permitted'])}<br>"
+                f"<b>Not Permitted (Red Line):</b> {escape(regional_brief['not_permitted'])}"
+                f"</div>"
                 f"</div>",
                 unsafe_allow_html=True,
             )
