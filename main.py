@@ -18,12 +18,20 @@ FALLBACK_MAIN_URL = (
 )
 
 DYNAMIC_NEWS_PATCH = '''
+import re
+import unicodedata
 import urllib.parse
+from datetime import timezone
 
 try:
     import feedparser
 except ImportError:
     feedparser = None
+
+try:
+    from fpdf import FPDF
+except ImportError:
+    FPDF = None
 
 try:
     from config import JURISDICTION_ALIASES
@@ -82,24 +90,21 @@ def _news_fallback(row):
     return str(headline), str(link)
 
 
-@st.cache_data(ttl=3600)
-def get_latest_jurisdiction_news(jurisdiction_name, df_row):
-    """Return the latest jurisdiction-specific regulatory update or safe row fallback."""
-    jurisdiction = str(jurisdiction_name or "").strip()
-    row = df_row if isinstance(df_row, dict) else {}
+def _entry_datetime(entry):
+    """Best-effort published/updated timestamp for an RSS entry."""
+    parsed = entry.get("published_parsed") or entry.get("updated_parsed")
+    if parsed:
+        try:
+            return datetime(*parsed[:6], tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            return None
+    return None
 
-    rss_url = REGULATORY_RSS_FEEDS.get(jurisdiction)
-    if not rss_url:
-        search_terms = JURISDICTION_ALIASES.get(jurisdiction, jurisdiction)
-        search_query = f"{search_terms} crypto regulation policy"
-        rss_url = (
-            "https://news.google.com/rss/search?q="
-            f"{urllib.parse.quote(search_query)}&hl=en-US&gl=US&ceid=US:en"
-        )
 
-    if feedparser is None:
-        return _news_fallback(row)
-
+def _parse_feed_entries(rss_url):
+    """Fetch and parse an RSS feed, returning entries or an empty list."""
+    if feedparser is None or not rss_url:
+        return []
     try:
         response = requests.get(
             rss_url,
@@ -108,17 +113,270 @@ def get_latest_jurisdiction_news(jurisdiction_name, df_row):
         )
         response.raise_for_status()
         parsed = feedparser.parse(response.content)
-        entries = getattr(parsed, "entries", []) or []
-        if entries:
-            first = entries[0]
-            title = str(first.get("title") or "").strip()
-            link = str(first.get("link") or "").strip()
-            if title and link:
-                return title, link
+        return list(getattr(parsed, "entries", []) or [])
     except Exception:
-        pass
+        return []
 
-    return _news_fallback(row)
+
+def _entries_to_articles(entries, max_articles=5, since=None):
+    """Normalize RSS entries to article dicts, optionally filtered to a cutoff."""
+    articles = []
+    for entry in entries:
+        published_dt = _entry_datetime(entry)
+        if since is not None:
+            if published_dt is None or published_dt < since:
+                continue
+        title = str(entry.get("title") or "").strip()
+        link = str(entry.get("link") or "").strip()
+        published = (
+            published_dt.strftime("%d %b %Y")
+            if published_dt
+            else str(entry.get("published") or entry.get("updated") or "").strip()
+        )
+        if title and link:
+            articles.append({"title": title, "link": link, "published": published})
+        if len(articles) >= max_articles:
+            break
+    return articles
+
+
+def _google_news_rss_url(query):
+    return (
+        "https://news.google.com/rss/search?q="
+        f"{urllib.parse.quote(query)}&hl=en-US&gl=US&ceid=US:en"
+    )
+
+
+@st.cache_data(ttl=3600)
+def get_weekly_jurisdiction_news(jurisdiction_name, df_row=None):
+    """Return 1-5 articles for a jurisdiction, prioritising the last 7 days of live RSS."""
+    jurisdiction = str(jurisdiction_name or "").strip()
+    row = df_row if isinstance(df_row, dict) else {}
+    search_terms = JURISDICTION_ALIASES.get(jurisdiction, jurisdiction)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+
+    # a. Official regulator RSS filtered to the last 7 days
+    official_rss = REGULATORY_RSS_FEEDS.get(jurisdiction)
+    if official_rss:
+        articles = _entries_to_articles(_parse_feed_entries(official_rss), since=cutoff)
+        if articles:
+            return articles
+
+    # b. Google News RSS with jurisdiction aliases, restricted to the last 7 days
+    weekly_query = f"({search_terms}) (fintech OR crypto OR digital asset OR regulation) when:7d"
+    articles = _entries_to_articles(
+        _parse_feed_entries(_google_news_rss_url(weekly_query)), since=cutoff
+    )
+    if articles:
+        return articles
+
+    # c. Live RSS fallback: latest live coverage without the 7-day window
+    live_query = f"({search_terms}) (fintech OR crypto OR regulation OR policy)"
+    articles = _entries_to_articles(_parse_feed_entries(_google_news_rss_url(live_query)))
+    if articles:
+        return articles
+
+    # Final safety net (never the primary source): static row content
+    headline, link = _news_fallback(row)
+    link = link if str(link).startswith("http") else ""
+    return [{"title": headline, "link": link, "published": ""}]
+
+
+def build_regional_brief(jurisdiction, df_row, articles):
+    """Derive the structured 4-part brief from row data and live RSS takeaways."""
+    row = df_row if isinstance(df_row, dict) else {}
+    name = str(jurisdiction or "this jurisdiction").strip() or "this jurisdiction"
+    framework = str(row.get("framework") or "").strip() or (
+        "the prevailing fintech regulatory framework continues to evolve"
+    )
+    try:
+        score = float(row.get("score"))
+    except (TypeError, ValueError):
+        score = None
+    try:
+        band = regional_rating_band(score) if score is not None else None
+    except Exception:
+        band = None
+
+    headlines = [str(a.get("title") or "").strip() for a in articles if a.get("title")]
+    top_headline = headlines[0] if headlines else "no live headlines were retrieved this week"
+    supporting = "; ".join(headlines[1:3])
+
+    key_insight = (
+        f"Core regulatory shift: {framework} "
+        f"This week's live RSS takeaway: {top_headline}."
+    )
+    if supporting:
+        key_insight += f" Related coverage: {supporting}."
+
+    if band == "HIGH":
+        main_opportunity = (
+            f"{name} offers a comparatively clear market-access and licensing route "
+            f"({score:g}/10), giving licensed institutions a first-mover path into "
+            "regulated digital-asset, tokenisation, and payment services while "
+            "supervisors actively refine the framework."
+        )
+        main_limitations = (
+            "Compliance expectations are high: licensing timelines, capital and custody "
+            "standards, and supervisory scrutiny can be demanding, and rule changes "
+            "tracked in the live headlines above may tighten obligations with limited "
+            "transition windows."
+        )
+        hypothetical_use_case = (
+            f"A mid-sized exchange or fintech obtains the relevant {name} licence, "
+            "onboards institutional clients under the supervised regime, and pilots a "
+            "tokenised product through the regulator's sandbox or guidance channel, using "
+            "this week's RSS updates to track evolving conditions."
+        )
+    elif band == "MID":
+        main_opportunity = (
+            f"{name} presents a workable but developing market-access route ({score:g}/10): "
+            "firms that engage supervisors early on licensing or sandbox pathways can "
+            "secure positioning before the framework fully matures, as signalled by the "
+            "live policy coverage above."
+        )
+        main_limitations = (
+            "Framework ambiguity, phased implementation, and overlapping supervisory "
+            "mandates create compliance friction; enforcement posture can shift quickly, "
+            "and some activities may remain restricted or require case-by-case approval."
+        )
+        hypothetical_use_case = (
+            f"A cross-border payments firm enters {name} via a supervised pilot or "
+            "limited licence, restricts higher-risk products until rules are finalised, "
+            "and monitors the weekly RSS feed to time its full licence application."
+        )
+    else:
+        main_opportunity = (
+            f"Opportunity in {name} is concentrated in narrow, supervised niches: "
+            "institutional infrastructure, wholesale pilots, or regulator-led sandbox "
+            "programmes, where early engagement can shape forthcoming rules."
+        )
+        main_limitations = (
+            "Material regulatory or market-access friction applies: restrictions, "
+            "enforcement risk, or outright prohibitions may limit retail-facing activity, "
+            "and non-compliance exposure is significant."
+        )
+        hypothetical_use_case = (
+            f"An institutional infrastructure provider scopes {name} strictly for a "
+            "wholesale or sandbox pilot, ring-fences retail exposure elsewhere, and uses "
+            "the weekly RSS brief to detect any easing of restrictions."
+        )
+
+    return {
+        "key_insight": key_insight,
+        "main_opportunity": main_opportunity,
+        "main_limitations": main_limitations,
+        "hypothetical_use_case": hypothetical_use_case,
+    }
+
+
+PDF_WATERMARK_TEXT = "COMPILED FROM GLOBAL FINTECH POLICY DASHBOARD"
+PDF_FOOTER_PREFIX = (
+    "Derived and compiled from Global Fintech Policy Dashboard | "
+    "Author: Melizza Anievas | "
+)
+PDF_LINKEDIN_URL = "https://www.linkedin.com/in/melizza-anievas"
+
+
+def _latin1_safe(text):
+    """Sanitize Unicode text so fpdf2 core fonts never hit an encoding crash."""
+    if text is None:
+        return ""
+    normalized = unicodedata.normalize("NFKC", str(text))
+    return normalized.encode("latin-1", "replace").decode("latin-1")
+
+
+if FPDF is not None:
+
+    class RegionalBriefPDF(FPDF):
+        """Multi-page PDF that stamps a watermark and running footer on every page."""
+
+        def header(self):
+            self.set_font("helvetica", "B", 9)
+            self.set_text_color(210, 210, 210)
+            try:
+                with self.rotation(45, self.w / 2, self.h / 2):
+                    self.set_xy(self.w / 2 - 70, self.h / 2)
+                    self.cell(140, 8, _latin1_safe(PDF_WATERMARK_TEXT), align="C")
+            except Exception:
+                self.set_xy(self.w - 100, 6)
+                self.cell(94, 6, _latin1_safe(PDF_WATERMARK_TEXT), align="R")
+            self.set_text_color(0, 0, 0)
+            self.set_xy(self.l_margin, self.t_margin)
+
+        def footer(self):
+            self.set_y(-15)
+            self.set_x(self.l_margin)
+            self.set_font("helvetica", "I", 7)
+            self.set_text_color(100, 100, 100)
+            self.write(4, _latin1_safe(PDF_FOOTER_PREFIX))
+            self.set_text_color(37, 99, 235)
+            self.write(4, PDF_LINKEDIN_URL, link=PDF_LINKEDIN_URL)
+
+else:
+    RegionalBriefPDF = None
+
+
+def build_regional_brief_pdf(jurisdiction, df_row, articles, brief, review_date):
+    """Render the weekly regional brief as a watermarked, multi-page PDF."""
+    if RegionalBriefPDF is None:
+        return None
+    try:
+        pdf = RegionalBriefPDF(orientation="P", unit="mm", format="A4")
+        pdf.set_margins(15, 15, 15)
+        pdf.set_auto_page_break(auto=True, margin=22)
+        pdf.add_page()
+
+        pdf.set_text_color(15, 23, 42)
+        pdf.set_font("helvetica", "B", 16)
+        pdf.multi_cell(
+            0, 8, _latin1_safe(f"Weekly Regional Fintech Brief: {jurisdiction}"),
+            new_x="LMARGIN", new_y="NEXT",
+        )
+        pdf.set_font("helvetica", "", 10)
+        pdf.set_text_color(71, 85, 105)
+        pdf.multi_cell(
+            0, 5, _latin1_safe(f"Reviewed {review_date} | 7-day live RSS briefing"),
+            new_x="LMARGIN", new_y="NEXT",
+        )
+        pdf.ln(3)
+
+        pdf.set_font("helvetica", "B", 11)
+        pdf.set_text_color(15, 23, 42)
+        pdf.multi_cell(0, 6, _latin1_safe("Live RSS Sources"), new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("helvetica", "", 9)
+        for article in articles:
+            published = str(article.get("published") or "").strip()
+            line = f"- {article.get('title')}"
+            if published:
+                line += f" ({published})"
+            pdf.set_text_color(15, 23, 42)
+            pdf.multi_cell(0, 5, _latin1_safe(line), new_x="LMARGIN", new_y="NEXT")
+            link = str(article.get("link") or "").strip()
+            if link.startswith("http"):
+                pdf.set_text_color(37, 99, 235)
+                pdf.multi_cell(
+                    0, 5, _latin1_safe(link), link=link, new_x="LMARGIN", new_y="NEXT"
+                )
+        pdf.ln(2)
+
+        for heading, body in (
+            ("Key Insight", brief["key_insight"]),
+            ("Main Opportunity", brief["main_opportunity"]),
+            ("Main Limitations / Threats / Warnings", brief["main_limitations"]),
+            ("Hypothetical Use Case", brief["hypothetical_use_case"]),
+        ):
+            pdf.set_font("helvetica", "B", 11)
+            pdf.set_text_color(15, 23, 42)
+            pdf.multi_cell(0, 6, _latin1_safe(heading), new_x="LMARGIN", new_y="NEXT")
+            pdf.set_font("helvetica", "", 10)
+            pdf.set_text_color(51, 65, 85)
+            pdf.multi_cell(0, 5, _latin1_safe(body), new_x="LMARGIN", new_y="NEXT")
+            pdf.ln(2)
+
+        return bytes(pdf.output())
+    except Exception:
+        return None
 '''
 
 UPDATED_EXECUTIVE_CSS = """.executive-banner { width:100%; box-sizing:border-box; background:#FFFFFF; border:1px solid #E2E8F0; border-radius:12px; padding:16px; margin:0 0 16px 0; box-shadow:0 10px 24px rgba(15,23,42,0.06); }
@@ -183,7 +441,7 @@ def patch_app_source(source):
         )
 
     marker = "# One current, jurisdiction-matched update per featured jurisdiction."
-    if marker in source and "def get_latest_jurisdiction_news" not in source:
+    if marker in source and "def get_weekly_jurisdiction_news" not in source:
         source = source.replace(marker, DYNAMIC_NEWS_PATCH + "\n" + marker, 1)
 
     legacy_executive_css = """.executive-banner { width:100%; box-sizing:border-box; background:#0B1B35; border:1px solid #D4AF37; border-left:6px solid #D4AF37; border-radius:4px; padding:20px 22px 22px 22px; margin:0 0 8px 0; box-shadow:0 8px 20px rgba(7,20,42,0.18); }
@@ -251,20 +509,41 @@ with col_title:
                 f"- **Latest regional fintech update — reviewed {regional_review_date}:** "
                 f"{update_link}"
             )'''
-    dynamic_render = '''            headline, link = get_latest_jurisdiction_news(jur["name"], jur)
-            normalized_link = str(link or "").strip()
-            update_text = (
-                f"[{headline}]({normalized_link})"
-                if normalized_link.startswith("http")
-                else headline
-            )
+    dynamic_render = '''            weekly_articles = get_weekly_jurisdiction_news(jur["name"], jur)
             st.markdown(
-                f"- **Latest regional fintech update — reviewed {regional_review_date}:** "
-                f"{update_text}"
-            )'''
+                f"- **Latest regional fintech update — reviewed {regional_review_date}** "
+                f"({len(weekly_articles)} live source(s), last 7 days):"
+            )
+            for weekly_article in weekly_articles:
+                article_link = str(weekly_article.get("link") or "").strip()
+                article_date = str(weekly_article.get("published") or "").strip()
+                date_suffix = f" · {article_date}" if article_date else ""
+                if article_link.startswith("http"):
+                    st.markdown(f"  - [{weekly_article['title']}]({article_link}){date_suffix}")
+                else:
+                    st.markdown(f"  - {weekly_article['title']}{date_suffix}")
+            regional_brief = build_regional_brief(jur["name"], jur, weekly_articles)
+            st.markdown(
+                f"  - **Key Insight:** {regional_brief['key_insight']}\\n"
+                f"  - **Main Opportunity:** {regional_brief['main_opportunity']}\\n"
+                f"  - **Main Limitations / Threats / Warnings:** {regional_brief['main_limitations']}\\n"
+                f"  - **Hypothetical Use Case:** {regional_brief['hypothetical_use_case']}"
+            )
+            weekly_pdf_bytes = build_regional_brief_pdf(
+                jur["name"], jur, weekly_articles, regional_brief, regional_review_date
+            )
+            if weekly_pdf_bytes:
+                pdf_slug = re.sub(r"[^A-Za-z0-9]+", "_", jur["name"]).strip("_") or "region"
+                st.download_button(
+                    label="📄 Download Weekly Region Brief (PDF)",
+                    data=weekly_pdf_bytes,
+                    file_name=f"{pdf_slug}_weekly_brief.pdf",
+                    mime="application/pdf",
+                    key=f"weekly_brief_pdf_{region_key}_{pdf_slug}",
+                )'''
     if legacy_render in source:
         source = source.replace(legacy_render, dynamic_render, 1)
-    elif "get_latest_jurisdiction_news(jur[\"name\"], jur)" not in source:
+    elif "get_weekly_jurisdiction_news(jur[\"name\"], jur)" not in source:
         raise RuntimeError("Could not locate the regional update render block to replace")
 
     return source
