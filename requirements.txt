@@ -6,3 +6,4 @@ streamlit==1.60.0
 feedparser==6.0.10
 legacy-cgi==2.6.4; python_version >= "3.13"
 fpdf2>=2.7.9
+google-generativeai>=0.8.3

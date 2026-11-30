@@ -25,6 +25,14 @@ from datetime import time as dt_time
 from datetime import timezone
 
 try:
+    import google.generativeai as genai
+except ImportError:
+    genai = None
+
+import json
+import os as _os
+
+try:
     import feedparser
 except ImportError:
     feedparser = None
@@ -160,6 +168,13 @@ def _split_title_publisher(raw_title):
     return title, publisher
 
 
+def _strip_html(raw_html, max_chars=450):
+    """Strip HTML tags from an RSS summary/description and normalize whitespace."""
+    text = re.sub(r"<[^>]+>", " ", str(raw_html or ""))
+    text = " ".join(text.split())
+    return text[:max_chars].strip()
+
+
 def _entries_to_articles(entries, max_articles=5, since=None):
     """Normalize RSS entries to article dicts, optionally filtered to a cutoff."""
     articles = []
@@ -175,6 +190,7 @@ def _entries_to_articles(entries, max_articles=5, since=None):
             if published_dt
             else str(entry.get("published") or entry.get("updated") or "").strip()
         )
+        summary = _strip_html(entry.get("summary") or entry.get("description"))
         if title and link:
             articles.append(
                 {
@@ -182,6 +198,7 @@ def _entries_to_articles(entries, max_articles=5, since=None):
                     "link": link,
                     "published": published,
                     "publisher": publisher,
+                    "summary": summary,
                 }
             )
         if len(articles) >= max_articles:
@@ -231,7 +248,7 @@ def get_weekly_jurisdiction_news(jurisdiction_name, window_key, df_row=None):
     # Final safety net (never the primary source): static row content
     headline, link = _news_fallback(row)
     link = link if str(link).startswith("http") else ""
-    return [{"title": headline, "link": link, "published": "", "publisher": ""}]
+    return [{"title": headline, "link": link, "published": "", "publisher": "", "summary": ""}]
 
 
 def _use_case_scenario(jurisdiction, band):
@@ -336,10 +353,108 @@ def _use_case_scenario(jurisdiction, band):
     )
 
 
+def _clean_jurisdiction_name(jurisdiction):
+    """Strip parenthetical regulator tags, e.g. 'Hong Kong (SFC / HKMA)' -> 'Hong Kong'."""
+    return re.sub(r"\\s*\\([^)]*\\)", "", str(jurisdiction or "")).strip() or str(jurisdiction or "").strip()
+
+
+def _first_sentences(text, max_sentences=2, max_chars=260):
+    """Extract the first factual sentence(s) from raw text, stripped and capped."""
+    clean = " ".join(str(text or "").split())
+    if not clean:
+        return ""
+    parts = re.split(r"(?<=[.!?])\\s+", clean)
+    picked = ""
+    for part in parts:
+        candidate = (picked + " " + part).strip()
+        if len(candidate) > max_chars:
+            break
+        picked = candidate
+        if picked.count(".") + picked.count("!") + picked.count("?") >= max_sentences:
+            break
+    return picked
+
+
+def _gemini_weekly_brief(jurisdiction_name, row, articles):
+    """Synthesize the weekly brief with Gemini from RSS summaries; None if unavailable."""
+    if genai is None:
+        return None
+    api_key = ""
+    try:
+        api_key = str(st.secrets.get("GEMINI_API_KEY", "") or "")
+    except Exception:
+        api_key = ""
+    if not api_key:
+        api_key = str(_os.environ.get("GEMINI_API_KEY", "") or "")
+    if not api_key:
+        return None
+
+    clean_name = _clean_jurisdiction_name(jurisdiction_name)
+    framework = str((row or {}).get("framework") or "").strip()
+    sources = []
+    for idx, article in enumerate(articles[:5], 1):
+        sources.append(
+            f"[{idx}] {article.get('title', '')}"
+            f" — {article.get('publisher', 'Unknown source')}"
+            f" ({article.get('published', 'undated')})\\n"
+            f"Summary: {article.get('summary', '')}"
+        )
+    sources_block = "\\n".join(sources) or "No live articles retrieved."
+
+    prompt = (
+        "You are a senior fintech regulatory counsel writing a weekly executive brief "
+        f"for {clean_name}.\\\n\\\n"
+        "Rules:\\\n"
+        "- Never use vague boilerplate such as 'offers a comparatively clear "
+        "market-access route' or 'compliance expectations are high'.\\\n"
+        "- Never quote raw article titles.\\\n"
+        "- Every section must cite concrete mechanisms, instruments, or supervisory "
+        "developments drawn directly from the RSS summaries and the regulatory "
+        "context below.\\\n"
+        f"- Refer to the jurisdiction only as '{clean_name}' (never parenthetical tags).\\\n"
+        "- Each field is 2-3 sentences maximum of concise executive prose.\\\n"
+        "- Return STRICT JSON only, no markdown, with keys: core_changes, "
+        "strategic_upside, friction_risks, scenario, permitted, not_permitted.\\\n\\\n"
+        f"Regulatory context: {framework or 'Not provided.'}\\\n\\\n"
+        f"This week's live sources:\\\n{sources_block}\\\n\\\n"
+        "Field definitions:\\\n"
+        "- core_changes: the specific regulatory action, consultation, or supervisory "
+        "development from this week's summaries and what changed operationally.\\\n"
+        "- strategic_upside: the concrete commercial, licensing, or institutional "
+        "advantage unlocked for market participants.\\\n"
+        "- friction_risks: specific compliance obligations, capital/custody hurdles, "
+        "timelines, or enforcement warnings.\\\n"
+        "- scenario: realistic 1-2 sentence operational setup naming the entity type, "
+        "product, and local regulator.\\\n"
+        "- permitted: a concrete action explicitly green-lighted under the current or "
+        "proposed framework.\\\n"
+        "- not_permitted: a concrete activity explicitly blocked or likely to trigger "
+        "enforcement."
+    )
+    try:
+        genai.configure(api_key=api_key)
+        model = genai.GenerativeModel("gemini-3.5-flash-lite")
+        response = model.generate_content(
+            prompt,
+            generation_config={"response_mime_type": "application/json"},
+        )
+        text = str(getattr(response, "text", "") or "").strip()
+        if text.startswith("```"):
+            text = re.sub(r"^```(json)?\\s*|\\s*```$", "", text).strip()
+        data = json.loads(text)
+        keys = ("core_changes", "strategic_upside", "friction_risks",
+                "scenario", "permitted", "not_permitted")
+        if all(str(data.get(k) or "").strip() for k in keys):
+            return {k: str(data[k]).strip() for k in keys}
+    except Exception:
+        return None
+    return None
+
+
 def build_regional_brief(jurisdiction, df_row, articles):
-    """Derive the structured 4-part brief from row data and live RSS takeaways."""
+    """Derive the structured executive brief from row data and live RSS summaries."""
     row = df_row if isinstance(df_row, dict) else {}
-    name = str(jurisdiction or "this jurisdiction").strip() or "this jurisdiction"
+    clean_name = _clean_jurisdiction_name(jurisdiction)
     framework = str(row.get("framework") or "").strip().rstrip(".") or (
         "The prevailing fintech regulatory framework continues to evolve"
     )
@@ -352,67 +467,67 @@ def build_regional_brief(jurisdiction, df_row, articles):
     except Exception:
         band = None
 
-    top = next((a for a in articles if a.get("title")), None)
-    if top:
-        meta_tag = f" ({top['publisher']})" if top.get("publisher") else ""
-        quoted_title = '"' + str(top["title"]) + '"'
-        takeaway = (
-            f"This week's live coverage is led by {quoted_title}{meta_tag}, "
-            f"signalling active supervisory momentum in {name}."
-        )
+    gemini_brief = _gemini_weekly_brief(jurisdiction, row, articles)
+    if gemini_brief:
+        return gemini_brief
+
+    summaries = [a for a in articles if str(a.get("summary") or "").strip()]
+    lead_fact = _first_sentences(summaries[0]["summary"]) if summaries else ""
+    second_fact = _first_sentences(summaries[1]["summary"], max_sentences=1) if len(summaries) > 1 else ""
+
+    if lead_fact:
+        core_changes = f"{lead_fact} {framework}.".replace("..", ".")
     else:
-        takeaway = (
-            "No live headlines were retrieved this week, so the framework "
-            "position below remains the primary reference point."
+        core_changes = (
+            f"{framework}. No new supervisory publications surfaced in the "
+            f"seven-day window for {clean_name}, so the standing framework above "
+            "remains the operative baseline."
         )
-    key_insight = f"{framework}. {takeaway}"
+    if second_fact:
+        core_changes = f"{core_changes} {second_fact}"
 
     if band == "HIGH":
-        main_opportunity = (
-            f"{name} offers a comparatively clear market-access and licensing "
-            "route, giving licensed institutions a first-mover path into "
-            "regulated digital-asset, tokenisation, and payment services while "
-            "supervisors actively refine the framework."
+        strategic_upside = (
+            f"Licensed institutions in {clean_name} can build on this week's "
+            "developments to expand supervised digital-asset, tokenisation, and "
+            "payment activity under the existing licensing regime, with the "
+            "regulator actively publishing guidance that de-risks product launches."
         )
-        main_limitations = (
-            "Compliance expectations are high: licensing timelines, capital and "
-            "custody standards, and supervisory scrutiny can be demanding, and "
-            "rule changes tracked in the live coverage above may tighten "
-            "obligations with limited transition windows."
+        friction_risks = (
+            "The binding constraints are licensing timelines, capital and custody "
+            "standards, and supervisory scrutiny; obligations can tighten with "
+            "limited transition windows as new guidance or rules take effect."
         )
     elif band == "MID":
-        main_opportunity = (
-            f"{name} presents a workable but developing market-access route. "
-            "Firms that engage supervisors early on licensing or sandbox "
-            "pathways can secure positioning before the framework fully "
-            "matures, as signalled by the live policy coverage above."
+        strategic_upside = (
+            f"Early movers in {clean_name} can secure licensing or sandbox "
+            "positioning before the framework fully matures, converting this "
+            "week's supervisory signals into first-mover institutional mandates."
         )
-        main_limitations = (
+        friction_risks = (
             "Framework ambiguity, phased implementation, and overlapping "
-            "supervisory mandates create compliance friction. Enforcement "
-            "posture can shift quickly, and some activities may remain "
-            "restricted or require case-by-case approval."
+            "supervisory mandates create concrete compliance friction, and "
+            "enforcement posture can shift before final rules land."
         )
     else:
-        main_opportunity = (
-            f"Opportunity in {name} is concentrated in narrow, supervised "
-            "niches: institutional infrastructure, wholesale pilots, or "
-            "regulator-led sandbox programmes, where early engagement can "
-            "shape forthcoming rules."
+        strategic_upside = (
+            f"Practical upside in {clean_name} is concentrated in supervised "
+            "niches — institutional infrastructure, wholesale pilots, and "
+            "regulator-led sandbox programmes — where early engagement can shape "
+            "forthcoming rules."
         )
-        main_limitations = (
-            "Material regulatory or market-access friction applies: "
-            "restrictions, enforcement risk, or outright prohibitions may "
-            "limit retail-facing activity, and non-compliance exposure is "
-            "significant."
+        friction_risks = (
+            "Material regulatory or market-access friction applies: restrictions, "
+            "enforcement exposure, or outright prohibitions constrain "
+            "retail-facing activity and raise non-compliance risk."
         )
 
-    scenario, permitted, not_permitted = _use_case_scenario(name, band)
+    scenario, permitted, not_permitted = _use_case_scenario(jurisdiction, band)
 
     return {
-        "key_insight": key_insight,
-        "main_opportunity": main_opportunity,
-        "main_limitations": main_limitations,
+        "core_changes": core_changes,
+        "strategic_upside": strategic_upside,
+        "friction_risks": friction_risks,
         "scenario": scenario,
         "permitted": permitted,
         "not_permitted": not_permitted,
@@ -423,9 +538,8 @@ def build_regional_brief(jurisdiction, df_row, articles):
 def synthesize_weekly_brief(jurisdiction_name, window_key, news_items, x_items, df_row=None):
     """Cached weekly brief synthesis; window_key buckets the cache per HKT refresh.
 
-    Serves the weekly Gemini synthesis window: when a Gemini API key is
-    configured this seam can delegate to the model; for now it deterministically
-    synthesizes the brief from the live news (and X/Twitter) items.
+    Delegates to Gemini (gemini-3.5-flash-lite) when GEMINI_API_KEY is
+    configured, otherwise falls back to the deterministic rule-based brief.
     """
     articles = list(news_items or []) + list(x_items or [])
     return build_regional_brief(jurisdiction_name, df_row, articles)
@@ -547,22 +661,61 @@ def build_regional_brief_pdf(jurisdiction, df_row, articles, brief, review_date)
             )
         pdf.ln(2)
 
-        use_case_body = (
-            f"Scenario: {brief['scenario']}\\n"
-            f"Permitted (Green Light): {brief['permitted']}\\n"
-            f"Not Permitted (Red Line): {brief['not_permitted']}"
-        )
         for heading, body, fill_rgb, border_rgb, title_rgb in (
-            ("Key Insight", brief["key_insight"],
+            ("Core Regulatory Changes", brief["core_changes"],
              (241, 245, 249), (226, 232, 240), (15, 23, 42)),
-            ("Main Opportunity", brief["main_opportunity"],
+            ("Strategic Upside", brief["strategic_upside"],
              (240, 253, 244), (187, 247, 208), (22, 101, 52)),
-            ("Main Limitations / Threats / Warnings", brief["main_limitations"],
+            ("Key Friction & Regulatory Risks", brief["friction_risks"],
              (254, 242, 242), (254, 202, 202), (153, 27, 27)),
-            ("Hypothetical Use Case — Permitted vs. Not Permitted", use_case_body,
-             (238, 242, 255), (199, 210, 254), (55, 48, 163)),
         ):
             _pdf_callout(pdf, heading, body, fill_rgb, border_rgb, title_rgb)
+
+        # Applied Boundary Test: scenario band, then two-column permitted/prohibited split
+        fill_rgb, border_rgb, title_rgb = (238, 242, 255), (199, 210, 254), (55, 48, 163)
+        pdf.set_fill_color(*fill_rgb)
+        pdf.set_draw_color(*border_rgb)
+        pdf.set_font("helvetica", "B", 11)
+        pdf.set_text_color(*title_rgb)
+        pdf.multi_cell(
+            0, 7, _latin1_safe("Applied Boundary Test: Permitted vs. Prohibited"),
+            border="LTR", fill=True, new_x="LMARGIN", new_y="NEXT",
+        )
+        pdf.set_font("helvetica", "", 10)
+        pdf.set_text_color(51, 65, 85)
+        pdf.multi_cell(
+            0, 5, _latin1_safe(f"Scenario: {brief['scenario']}"),
+            border="LR", fill=True, new_x="LMARGIN", new_y="NEXT",
+        )
+
+        col_w = (pdf.w - pdf.l_margin - pdf.r_margin) / 2
+        y_top = pdf.get_y()
+
+        def _boundary_column(x_pos, heading, body, heading_rgb):
+            pdf.set_xy(x_pos, y_top)
+            pdf.set_font("helvetica", "B", 10)
+            pdf.set_text_color(*heading_rgb)
+            pdf.multi_cell(
+                col_w, 6, _latin1_safe(heading),
+                border="LR", fill=True, new_x="LMARGIN", new_y="NEXT",
+            )
+            pdf.set_x(x_pos)
+            pdf.set_font("helvetica", "", 9)
+            pdf.set_text_color(51, 65, 85)
+            pdf.multi_cell(
+                col_w, 5, _latin1_safe(body),
+                border="LBR", fill=True, new_x="LMARGIN", new_y="NEXT",
+            )
+            return pdf.get_y()
+
+        left_y = _boundary_column(
+            pdf.l_margin, "Permitted (Green Light)", brief["permitted"], (22, 101, 52)
+        )
+        right_y = _boundary_column(
+            pdf.l_margin + col_w, "Not Permitted (Red Line)", brief["not_permitted"], (153, 27, 27)
+        )
+        pdf.set_y(max(left_y, right_y))
+        pdf.ln(3)
 
         return bytes(pdf.output())
     except Exception:
@@ -756,9 +909,24 @@ if st.sidebar.button(
             regional_brief = synthesize_weekly_brief(
                 jur["name"], refresh_window_key, weekly_items, [], jur
             )
+            publisher_pills = []
+            seen_publishers = set()
+            for weekly_article in weekly_items:
+                publisher_name = str(weekly_article.get("publisher") or "").strip()
+                article_link = str(weekly_article.get("link") or "").strip()
+                if not publisher_name or publisher_name in seen_publishers:
+                    continue
+                seen_publishers.add(publisher_name)
+                if article_link.startswith("http"):
+                    publisher_pills.append(f"[{publisher_name} ↗]({article_link})")
+                else:
+                    publisher_pills.append(publisher_name)
+                if len(publisher_pills) >= 3:
+                    break
+            pills_suffix = " · " + " ".join(publisher_pills) if publisher_pills else ""
             st.markdown(
                 f"**Latest regional fintech update — reviewed {regional_review_date}** "
-                f"· {refresh_window_label} · {len(weekly_items)} live source(s), last 7 days"
+                f"· {refresh_window_label}{pills_suffix}"
             )
             with st.expander(
                 f"📰 Live Weekly Sources ({len(weekly_items)} verified links)",
@@ -783,25 +951,31 @@ if st.sidebar.button(
                         st.markdown(f"- {weekly_article['title']}{meta_suffix}")
             st.markdown(
                 f"<div class='brief-insight-card'>"
-                f"<div class='brief-card-title'>💡 Key Insight</div>"
-                f"<div class='brief-card-body'>{escape(regional_brief['key_insight'])}</div>"
+                f"<div class='brief-card-title'>📋 Core Regulatory Changes</div>"
+                f"<div class='brief-card-body'>{escape(regional_brief['core_changes'])}</div>"
                 f"</div>"
                 f"<div class='brief-grid-2col'>"
                 f"<div class='brief-opp-card'>"
-                f"<div class='brief-card-title'>🚀 Main Opportunity</div>"
-                f"<div class='brief-card-body'>{escape(regional_brief['main_opportunity'])}</div>"
+                f"<div class='brief-card-title'>🚀 Strategic Upside</div>"
+                f"<div class='brief-card-body'>{escape(regional_brief['strategic_upside'])}</div>"
                 f"</div>"
                 f"<div class='brief-risk-card'>"
-                f"<div class='brief-card-title'>⚠️ Main Limitations / Threats / Warnings</div>"
-                f"<div class='brief-card-body'>{escape(regional_brief['main_limitations'])}</div>"
+                f"<div class='brief-card-title'>⚠️ Key Friction &amp; Regulatory Risks</div>"
+                f"<div class='brief-card-body'>{escape(regional_brief['friction_risks'])}</div>"
                 f"</div>"
                 f"</div>"
                 f"<div class='brief-usecase-card'>"
-                f"<div class='brief-card-title'>🧪 Hypothetical Use Case — Permitted vs. Not Permitted</div>"
-                f"<div class='brief-card-body'>"
-                f"<b>Scenario:</b> {escape(regional_brief['scenario'])}<br>"
-                f"<b>Permitted (Green Light):</b> {escape(regional_brief['permitted'])}<br>"
-                f"<b>Not Permitted (Red Line):</b> {escape(regional_brief['not_permitted'])}"
+                f"<div class='brief-card-title'>⚖️ Applied Boundary Test: Permitted vs. Prohibited</div>"
+                f"<div class='brief-card-body'>{escape(regional_brief['scenario'])}</div>"
+                f"<div class='brief-grid-2col' style='margin-top:10px;margin-bottom:0'>"
+                f"<div class='brief-opp-card'>"
+                f"<div class='brief-card-title'>✅ Permitted (Green Light)</div>"
+                f"<div class='brief-card-body'>{escape(regional_brief['permitted'])}</div>"
+                f"</div>"
+                f"<div class='brief-risk-card'>"
+                f"<div class='brief-card-title'>🚫 Not Permitted (Red Line)</div>"
+                f"<div class='brief-card-body'>{escape(regional_brief['not_permitted'])}</div>"
+                f"</div>"
                 f"</div>"
                 f"</div>",
                 unsafe_allow_html=True,
