@@ -379,6 +379,25 @@ def build_regional_brief_pdf(jurisdiction, df_row, articles, brief, review_date)
         return None
 '''
 
+WEEKLY_BRIEF_CSS_INJECT = '''st.markdown("""
+<style>
+.brief-insight-card { width:100%; box-sizing:border-box; background:#F1F5F9; border:1px solid #E2E8F0; border-left:4px solid #0284C7; border-radius:10px; padding:16px 20px; margin-bottom:12px; }
+.brief-grid-2col { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:12px; }
+.brief-opp-card { background:#F0FDF4; border:1px solid #BBF7D0; border-radius:10px; padding:16px; }
+.brief-risk-card { background:#FEF2F2; border:1px solid #FECACA; border-radius:10px; padding:16px; }
+.brief-usecase-card { width:100%; box-sizing:border-box; background:#EEF2FF; border:1px solid #C7D2FE; border-radius:10px; padding:16px 20px; margin-bottom:14px; }
+.brief-card-title { font-weight:700; font-size:0.95rem; margin-bottom:6px; }
+.brief-insight-card .brief-card-title { color:#0F172A; }
+.brief-opp-card .brief-card-title { color:#166534; }
+.brief-risk-card .brief-card-title { color:#991B1B; }
+.brief-usecase-card .brief-card-title { color:#3730A3; }
+.brief-card-body { color:#334155; font-size:0.9rem; line-height:1.55; }
+@media (max-width: 768px) {
+    .brief-grid-2col { grid-template-columns:1fr; }
+}
+</style>
+""", unsafe_allow_html=True)
+'''
 UPDATED_EXECUTIVE_CSS = """.executive-banner { width:100%; box-sizing:border-box; background:#FFFFFF; border:1px solid #E2E8F0; border-radius:12px; padding:16px; margin:0 0 16px 0; box-shadow:0 10px 24px rgba(15,23,42,0.06); }
 .executive-kicker { color:#6366F1; font-size:0.68rem; letter-spacing:0.1em; text-transform:uppercase; font-weight:800; margin-bottom:8px; }
 .executive-credentials { color:#475569; font-size:0.88rem; line-height:1.45; font-weight:500; }
@@ -443,6 +462,14 @@ def patch_app_source(source):
     marker = "# One current, jurisdiction-matched update per featured jurisdiction."
     if marker in source and "def get_weekly_jurisdiction_news" not in source:
         source = source.replace(marker, DYNAMIC_NEWS_PATCH + "\n" + marker, 1)
+
+    brief_css_anchor = 'st.subheader("🌍 Regional Fintech Intelligence")'
+    if brief_css_anchor in source and "brief-insight-card" not in source:
+        source = source.replace(
+            brief_css_anchor,
+            WEEKLY_BRIEF_CSS_INJECT + "\n" + brief_css_anchor,
+            1,
+        )
 
     legacy_executive_css = """.executive-banner { width:100%; box-sizing:border-box; background:#0B1B35; border:1px solid #D4AF37; border-left:6px solid #D4AF37; border-radius:4px; padding:20px 22px 22px 22px; margin:0 0 8px 0; box-shadow:0 8px 20px rgba(7,20,42,0.18); }
 .executive-banner .executive-title { color:#F8FAFC !important; font-size:clamp(1.65rem,3vw,2.55rem); line-height:1.12; font-weight:850; letter-spacing:-0.02em; margin:0 0 18px 0; }
@@ -509,28 +536,49 @@ with col_title:
                 f"- **Latest regional fintech update — reviewed {regional_review_date}:** "
                 f"{update_link}"
             )'''
-    dynamic_render = '''            weekly_articles = get_weekly_jurisdiction_news(jur["name"], jur)
+    dynamic_render = '''            weekly_items = get_weekly_jurisdiction_news(jur["name"], jur)
+            regional_brief = build_regional_brief(jur["name"], jur, weekly_items)
             st.markdown(
-                f"- **Latest regional fintech update — reviewed {regional_review_date}** "
-                f"({len(weekly_articles)} live source(s), last 7 days):"
+                f"**Latest regional fintech update — reviewed {regional_review_date}** "
+                f"· {len(weekly_items)} live source(s), last 7 days"
             )
-            for weekly_article in weekly_articles:
-                article_link = str(weekly_article.get("link") or "").strip()
-                article_date = str(weekly_article.get("published") or "").strip()
-                date_suffix = f" · {article_date}" if article_date else ""
-                if article_link.startswith("http"):
-                    st.markdown(f"  - [{weekly_article['title']}]({article_link}){date_suffix}")
-                else:
-                    st.markdown(f"  - {weekly_article['title']}{date_suffix}")
-            regional_brief = build_regional_brief(jur["name"], jur, weekly_articles)
+            with st.expander(
+                f"📰 Live Weekly Sources ({len(weekly_items)} verified links)",
+                expanded=False,
+            ):
+                for weekly_article in weekly_items:
+                    article_link = str(weekly_article.get("link") or "").strip()
+                    article_date = str(weekly_article.get("published") or "").strip()
+                    date_suffix = f" · {article_date}" if article_date else ""
+                    if article_link.startswith("http"):
+                        st.markdown(
+                            f"- [{weekly_article['title']}]({article_link}){date_suffix}"
+                        )
+                    else:
+                        st.markdown(f"- {weekly_article['title']}{date_suffix}")
             st.markdown(
-                f"  - **Key Insight:** {regional_brief['key_insight']}\\n"
-                f"  - **Main Opportunity:** {regional_brief['main_opportunity']}\\n"
-                f"  - **Main Limitations / Threats / Warnings:** {regional_brief['main_limitations']}\\n"
-                f"  - **Hypothetical Use Case:** {regional_brief['hypothetical_use_case']}"
+                f"<div class='brief-insight-card'>"
+                f"<div class='brief-card-title'>💡 Key Insight</div>"
+                f"<div class='brief-card-body'>{escape(regional_brief['key_insight'])}</div>"
+                f"</div>"
+                f"<div class='brief-grid-2col'>"
+                f"<div class='brief-opp-card'>"
+                f"<div class='brief-card-title'>🚀 Main Opportunity</div>"
+                f"<div class='brief-card-body'>{escape(regional_brief['main_opportunity'])}</div>"
+                f"</div>"
+                f"<div class='brief-risk-card'>"
+                f"<div class='brief-card-title'>⚠️ Main Limitations / Threats / Warnings</div>"
+                f"<div class='brief-card-body'>{escape(regional_brief['main_limitations'])}</div>"
+                f"</div>"
+                f"</div>"
+                f"<div class='brief-usecase-card'>"
+                f"<div class='brief-card-title'>🧪 Hypothetical Use Case</div>"
+                f"<div class='brief-card-body'>{escape(regional_brief['hypothetical_use_case'])}</div>"
+                f"</div>",
+                unsafe_allow_html=True,
             )
             weekly_pdf_bytes = build_regional_brief_pdf(
-                jur["name"], jur, weekly_articles, regional_brief, regional_review_date
+                jur["name"], jur, weekly_items, regional_brief, regional_review_date
             )
             if weekly_pdf_bytes:
                 pdf_slug = re.sub(r"[^A-Za-z0-9]+", "_", jur["name"]).strip("_") or "region"
