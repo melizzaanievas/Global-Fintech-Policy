@@ -80,11 +80,40 @@ PDF_FOOTER_PREFIX = (
     "Author: Melizza Anievas | "
 )
 PDF_LINKEDIN_URL = "https://www.linkedin.com/in/melizza-anievas"
-NEWS_CACHE_VERSION = "v4"
+NEWS_CACHE_VERSION = "v6"
 GOOGLE_TOPIC_TERMS = (
-    '"virtual asset" OR stablecoin OR licensing OR custody OR bill OR ordinance'
+    "fintech OR tokenization OR tokenisation OR \"virtual asset\" OR "
+    "\"virtual assets\" OR \"digital asset\" OR \"digital assets\" OR "
+    "stablecoin OR VASP OR VATP"
 )
-GOOGLE_NEGATIVE_EXCLUSIONS = "-SIX -TWINT -hackathon -game"
+GOOGLE_NEGATIVE_EXCLUSIONS = (
+    '-SIX -TWINT -hackathon -game -"The Sandbox" -"carried interest" '
+    '-"credit card" -"bonus claim"'
+)
+TRACKED_TOPIC_KEYWORDS = [
+    "fintech",
+    "tokenization",
+    "tokenisation",
+    "tokenised",
+    "tokenized",
+    "virtual asset",
+    "digital asset",
+    "stablecoin",
+    "vasp",
+    "vatp",
+    "web3",
+    "cbdc",
+    "on-chain",
+    "crypto",
+]
+NEGATIVE_TITLE_EXCLUSIONS = [
+    "carried interest",
+    "credit card",
+    "bonus claim",
+    "yuan tender",
+    "creative minds",
+    "twint",
+]
 _LEGISLATIVE_KEYWORDS = (
     "legco",
     "gazetted",
@@ -217,11 +246,23 @@ def _is_noise_article(article):
             str(article.get("publisher") or ""),
         ]
     ).lower()
+    title_l = str(article.get("title") or "").lower()
+    if any(term in title_l for term in NEGATIVE_TITLE_EXCLUSIONS):
+        return True
     return any(re.search(rf"\b{re.escape(term)}\b", haystack) for term in _NOISE_KEYWORDS)
+
+
+def _matches_tracked_topic(article):
+    haystack = (
+        str(article.get("title") or "") + " " + str(article.get("summary") or "")
+    ).lower()
+    return any(keyword in haystack for keyword in TRACKED_TOPIC_KEYWORDS)
 
 
 def _matches_jurisdiction(article, keywords):
     if _is_noise_article(article):
+        return False
+    if not _matches_tracked_topic(article):
         return False
     haystack = " ".join(
         [
@@ -435,9 +476,9 @@ def get_weekly_jurisdiction_news(jurisdiction_name, window_key):
         if items:
             return items, "Official Regulator RSS (Last 7 Days)", True
 
-    entity_query = _focused_entity_query(jurisdiction, search_terms)
     grouped_query = (
-        f"({entity_query}) ({GOOGLE_TOPIC_TERMS}) {GOOGLE_NEGATIVE_EXCLUSIONS}"
+        f'("{jurisdiction}" OR {search_terms}) ({GOOGLE_TOPIC_TERMS}) '
+        f"{GOOGLE_NEGATIVE_EXCLUSIONS}"
     )
     weekly_query = f"{grouped_query} when:7d"
     items = _fetch_rss_entries(
