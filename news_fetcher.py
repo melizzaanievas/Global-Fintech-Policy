@@ -80,14 +80,21 @@ PDF_FOOTER_PREFIX = (
     "Author: Melizza Anievas | "
 )
 PDF_LINKEDIN_URL = "https://www.linkedin.com/in/melizza-anievas"
+NEWS_CACHE_VERSION = "v2"
 GOOGLE_TOPIC_TERMS = (
-    "fintech OR stablecoin OR crypto OR licensing OR regulation OR VASP OR "
-    'ordinance OR bill OR LegCo OR custody OR advisory OR "virtual asset"'
+    "ordinance OR bill OR LegCo OR licensing OR custody OR stablecoin OR "
+    'VASP OR "virtual asset" OR fintech'
 )
-GOOGLE_SANDBOX_TERMS = '"HKMA sandbox" OR "SFC sandbox"'
 GOOGLE_NEGATIVE_EXCLUSIONS = (
     '-SIX -TWINT -"Creative Minds" -hackathon -game -"The Sandbox"'
 )
+_LEGISLATIVE_KEYWORDS = (
+    "legco",
+    "gazetted",
+    "amendment bill",
+    "virtual asset services",
+)
+_NOISE_KEYWORDS = ("six", "twint")
 _HUMANIZE_REPLACEMENTS = (
     (re.compile(r"\\\$"), ""),
     (re.compile(r"\bleverages\b", re.I), "uses"),
@@ -127,20 +134,20 @@ def get_refresh_window_key(now=None):
     if current < dt_time(8, 30):
         bucket_date = (now - timedelta(days=1)).strftime("%Y-%m-%d")
         return (
-            f"{bucket_date}-PM",
+            f"{NEWS_CACHE_VERSION}-{bucket_date}-PM",
             "End-of-Day Briefing (17:30 HKT)",
             now.strftime("%d %b %Y %H:%M HKT"),
         )
     if current < dt_time(17, 30):
         bucket_date = now.strftime("%Y-%m-%d")
         return (
-            f"{bucket_date}-AM",
+            f"{NEWS_CACHE_VERSION}-{bucket_date}-AM",
             "Morning Briefing (08:30 HKT)",
             now.strftime("%d %b %Y %H:%M HKT"),
         )
     bucket_date = now.strftime("%Y-%m-%d")
     return (
-        f"{bucket_date}-PM",
+        f"{NEWS_CACHE_VERSION}-{bucket_date}-PM",
         "End-of-Day Briefing (17:30 HKT)",
         now.strftime("%d %b %Y %H:%M HKT"),
     )
@@ -190,19 +197,37 @@ def _jurisdiction_keywords(jurisdiction):
             continue
         seen.add(lowered)
         keywords.append(token)
+    for extra in _LEGISLATIVE_KEYWORDS:
+        if extra not in seen:
+            seen.add(extra)
+            keywords.append(extra)
     return keywords
 
 
+def _is_noise_article(article):
+    haystack = " ".join(
+        [
+            str(article.get("title") or ""),
+            str(article.get("summary") or ""),
+            str(article.get("publisher") or ""),
+        ]
+    ).lower()
+    return any(re.search(rf"\b{re.escape(term)}\b", haystack) for term in _NOISE_KEYWORDS)
+
+
 def _matches_jurisdiction(article, keywords):
-    if not keywords:
-        return True
+    if _is_noise_article(article):
+        return False
     haystack = " ".join(
         [
             str(article.get("title") or ""),
             str(article.get("summary") or ""),
         ]
     ).lower()
-    return any(keyword.lower() in haystack for keyword in keywords)
+    match_terms = list(keywords or []) + list(_LEGISLATIVE_KEYWORDS)
+    if not match_terms:
+        return True
+    return any(keyword.lower() in haystack for keyword in match_terms)
 
 
 def _clean_rss_text(text):
@@ -361,10 +386,11 @@ def get_weekly_jurisdiction_news(jurisdiction_name, window_key):
         if items:
             return items, "Official Regulator RSS (Last 7 Days)", True
 
-    weekly_query = (
-        f'"{jurisdiction}" ({search_terms}) ({GOOGLE_TOPIC_TERMS}) '
-        f"({GOOGLE_SANDBOX_TERMS}) when:7d {GOOGLE_NEGATIVE_EXCLUSIONS}"
+    grouped_query = (
+        f'("{jurisdiction}" OR {search_terms}) ({GOOGLE_TOPIC_TERMS}) '
+        f"{GOOGLE_NEGATIVE_EXCLUSIONS}"
     )
+    weekly_query = f"{grouped_query} when:7d"
     items = _fetch_rss_entries(
         _google_news_rss_url(weekly_query),
         max_age_days=7,
@@ -374,10 +400,7 @@ def get_weekly_jurisdiction_news(jurisdiction_name, window_key):
     if items:
         return items, "Weekly Regional News (Last 7 Days)", True
 
-    live_query = (
-        f"({search_terms}) ({GOOGLE_TOPIC_TERMS}) ({GOOGLE_SANDBOX_TERMS}) "
-        f"{GOOGLE_NEGATIVE_EXCLUSIONS}"
-    )
+    live_query = grouped_query
     items = _fetch_rss_entries(
         _google_news_rss_url(live_query),
         max_age_days=None,
@@ -736,6 +759,28 @@ if FPDF is not None:
             return
 
         def footer(self):
+            x, y = self.get_x(), self.get_y()
+            self.set_font("Helvetica", "B", 20)
+            self.set_text_color(230, 234, 240)
+            try:
+                with self.rotation(angle=35, x=105, y=148):
+                    self.set_xy(10, 143)
+                    self.cell(
+                        190,
+                        10,
+                        _latin1_safe(PDF_WATERMARK_TEXT),
+                        align="C",
+                    )
+            except TypeError:
+                with self.rotation(35, 105, 148):
+                    self.set_xy(10, 143)
+                    self.cell(
+                        190,
+                        10,
+                        _latin1_safe(PDF_WATERMARK_TEXT),
+                        align="C",
+                    )
+            self.set_xy(x, y)
             self.set_y(-15)
             self.set_x(self.l_margin)
             self.set_font("helvetica", "I", 7)
@@ -897,25 +942,6 @@ def build_regional_brief_pdf(
             (153, 27, 27),
         )
         pdf.set_y(max(left_end_y, right_end_y) + 6)
-        _stamp_pdf_watermarks(pdf)
         return bytes(pdf.output())
     except Exception:
         return None
-
-
-def _stamp_pdf_watermarks(pdf):
-    """Stamp the diagonal watermark last so opaque cards cannot clip it."""
-    mark = _latin1_safe(PDF_WATERMARK_TEXT)
-    for page_no in range(1, pdf.page_no() + 1):
-        pdf.page = page_no
-        pdf.set_font("helvetica", "B", 22)
-        pdf.set_text_color(226, 232, 240)
-        text_w = pdf.get_string_width(mark)
-        try:
-            with pdf.rotation(35, 105, 148):
-                pdf.set_xy(105 - (text_w / 2.0), 148)
-                pdf.cell(text_w, 10, mark)
-        except Exception:
-            pdf.set_xy(105 - (text_w / 2.0), 148)
-            pdf.cell(text_w, 10, mark)
-        pdf.set_text_color(0, 0, 0)
