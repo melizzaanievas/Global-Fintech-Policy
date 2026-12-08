@@ -80,6 +80,40 @@ PDF_FOOTER_PREFIX = (
     "Author: Melizza Anievas | "
 )
 PDF_LINKEDIN_URL = "https://www.linkedin.com/in/melizza-anievas"
+GOOGLE_TOPIC_TERMS = (
+    "fintech OR stablecoin OR crypto OR licensing OR regulation OR VASP OR "
+    'ordinance OR bill OR LegCo OR custody OR advisory OR "virtual asset"'
+)
+GOOGLE_SANDBOX_TERMS = '"HKMA sandbox" OR "SFC sandbox"'
+GOOGLE_NEGATIVE_EXCLUSIONS = (
+    '-SIX -TWINT -"Creative Minds" -hackathon -game -"The Sandbox"'
+)
+_HUMANIZE_REPLACEMENTS = (
+    (re.compile(r"\\\$"), ""),
+    (re.compile(r"\bleverages\b", re.I), "uses"),
+    (re.compile(r"\bleveraging\b", re.I), "using"),
+    (re.compile(r"\bleveraged\b", re.I), "used"),
+    (re.compile(r"\bleverage\b", re.I), "use"),
+    (re.compile(r"\brigorously\b", re.I), "strictly"),
+    (re.compile(r"\brigorous\b", re.I), "strict"),
+    (re.compile(r"\brobustly\b", re.I), "firmly"),
+    (re.compile(r"\brobust\b", re.I), "established"),
+    (re.compile(r"\bdelve[sd]?\b", re.I), ""),
+    (re.compile(r"\bunlock(?:s|ed|ing)?\b", re.I), ""),
+    (re.compile(r"\belevate[sd]?\b", re.I), ""),
+    (re.compile(r"\belevating\b", re.I), ""),
+    (re.compile(r"\bempower(?:s|ed|ing)?\b", re.I), ""),
+    (re.compile(r"\bseamless(?:ly)?\b", re.I), ""),
+    (re.compile(r"\bharness(?:es|ed|ing)?\b", re.I), "use"),
+    (re.compile(r"\btransformative\b", re.I), ""),
+    (re.compile(r"\bcutting-edge\b", re.I), ""),
+    (re.compile(r"\blandscape\b", re.I), "market"),
+    (re.compile(r"\becosystem\b", re.I), "market"),
+    (re.compile(r"\bnavigate[sd]?\b", re.I), ""),
+    (re.compile(r"\bnavigating\b", re.I), ""),
+    (re.compile(r"\bcrucial\b", re.I), ""),
+    (re.compile(r"\bpivotal\b", re.I), ""),
+)
 
 
 def get_refresh_window_key(now=None):
@@ -166,10 +200,45 @@ def _matches_jurisdiction(article, keywords):
         [
             str(article.get("title") or ""),
             str(article.get("summary") or ""),
-            str(article.get("publisher") or ""),
         ]
     ).lower()
     return any(keyword.lower() in haystack for keyword in keywords)
+
+
+def _clean_rss_text(text):
+    cleaned = str(text or "").replace("\\$", "")
+    cleaned = cleaned.replace("·", "|").replace("—", "-").replace("–", "-")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    return cleaned
+
+
+def _format_source_meta(published_display, publisher):
+    date_part = _clean_rss_text(published_display)
+    publisher_part = _clean_rss_text(publisher)
+    if date_part and publisher_part:
+        return f"{date_part} | {publisher_part}"
+    return date_part or publisher_part
+
+
+def _humanize_text(text):
+    """Strip AI punctuation/buzzwords and escaped dollar signs."""
+    out = str(text or "")
+    out = out.replace("\\$", "")
+    out = out.replace("—", ", ")
+    out = out.replace("–", "-")
+    out = out.replace("−", "-")
+    out = out.replace("·", " | ")
+    for pattern, replacement in _HUMANIZE_REPLACEMENTS:
+        out = pattern.sub(replacement, out)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r"\s+,", ",", out)
+    out = re.sub(r"\s+\.", ".", out)
+    out = re.sub(r"\s+;", ";", out)
+    return out.strip()
+
+
+def _humanize_brief(brief):
+    return {key: _humanize_text(value) for key, value in (brief or {}).items()}
 
 
 def _entry_timestamp(entry):
@@ -250,9 +319,13 @@ def _fetch_rss_entries(rss_url, max_age_days=None, limit=5, keywords=None):
             if age_days > max_age_days:
                 continue
         title, publisher = _split_title_publisher(entry.get("title"))
+        title = _clean_rss_text(title)
+        publisher = _clean_rss_text(publisher)
         link = str(entry.get("link") or "").strip()
         published_display = _format_published_display(ts) if ts else ""
-        summary = _strip_html(entry.get("summary") or entry.get("description"))
+        summary = _clean_rss_text(
+            _strip_html(entry.get("summary") or entry.get("description"))
+        )
         if not (title and link):
             continue
         article = {
@@ -261,6 +334,7 @@ def _fetch_rss_entries(rss_url, max_age_days=None, limit=5, keywords=None):
             "link": link,
             "published": published_display,
             "published_display": published_display,
+            "source_meta": _format_source_meta(published_display, publisher),
             "summary": summary,
             "ts": float(ts or 0.0),
         }
@@ -288,8 +362,8 @@ def get_weekly_jurisdiction_news(jurisdiction_name, window_key):
             return items, "Official Regulator RSS (Last 7 Days)", True
 
     weekly_query = (
-        f'"{jurisdiction}" ({search_terms}) '
-        "(fintech OR stablecoin OR crypto OR licensing OR regulation OR VASP) when:7d"
+        f'"{jurisdiction}" ({search_terms}) ({GOOGLE_TOPIC_TERMS}) '
+        f"({GOOGLE_SANDBOX_TERMS}) when:7d {GOOGLE_NEGATIVE_EXCLUSIONS}"
     )
     items = _fetch_rss_entries(
         _google_news_rss_url(weekly_query),
@@ -301,7 +375,8 @@ def get_weekly_jurisdiction_news(jurisdiction_name, window_key):
         return items, "Weekly Regional News (Last 7 Days)", True
 
     live_query = (
-        f"({search_terms}) (fintech OR crypto OR digital asset OR regulation OR policy)"
+        f"({search_terms}) ({GOOGLE_TOPIC_TERMS}) ({GOOGLE_SANDBOX_TERMS}) "
+        f"{GOOGLE_NEGATIVE_EXCLUSIONS}"
     )
     items = _fetch_rss_entries(
         _google_news_rss_url(live_query),
@@ -317,7 +392,7 @@ def get_weekly_jurisdiction_news(jurisdiction_name, window_key):
         )
         return (
             items,
-            f"No updates in last 7 days · Last recorded update: {latest_date}",
+            f"No updates in last 7 days | Last recorded update: {latest_date}",
             False,
         )
     return [], "No live RSS updates available", False
@@ -348,12 +423,17 @@ def _use_case_scenario(jurisdiction):
     n = str(jurisdiction or "").lower()
     if "hong kong" in n or "hkma" in n or "sfc" in n:
         return (
-            "A licensed SFC virtual-asset trading platform or HKMA stablecoin "
-            "sandbox participant issues an institutional HKD-pegged settlement token.",
-            "Onboarding professional investors under SFC AML/custody rules and testing "
-            "reserve attestations in the HKMA sandbox.",
-            "Offering unapproved yield-bearing stablecoins or marketing unlicensed "
-            "offshore tokens to Hong Kong retail investors.",
+            "An SFC-licensed VATP or a firm preparing VA dealing, advisory, "
+            "management, or custody permissions under the Virtual Asset Services "
+            "Legislation (Amendment) Bill 2026 issues an institutional HKD-referenced "
+            "settlement token.",
+            "Serving professional investors under an SFC VATP licence or the forthcoming "
+            "VA dealing, advisory, management, and custody licences. Optional HKMA or "
+            "SFC sandbox testing may be used for product trials but is not a mandatory "
+            "pre-clearance gate for production.",
+            "Dealing in, advising on, managing, or providing custody of virtual assets "
+            "for the Hong Kong public without the required SFC licence, or marketing "
+            "unlicensed offshore tokens to retail investors.",
         )
     if "singapore" in n or "mas" in n:
         return (
@@ -468,8 +548,17 @@ def _gemini_weekly_brief(jurisdiction_name, row, articles, is_weekly_fresh=True)
         "- Never use vague boilerplate such as 'offers a comparatively clear "
         "market-access route' or 'compliance expectations are high'.\n"
         "- Never quote raw article titles.\n"
-        "- Never use em dashes or AI buzzwords such as landscape, delve, robust, "
-        "tapestry, or crucial.\n"
+        "- Legal Accuracy Rule: Never claim that regulatory sandboxes (including "
+        "HKMA/SFC GenA.I. Sandbox++) are mandatory pre-clearance gates that prohibit "
+        "production deployment. Distinguish optional supervisory testing environments "
+        "from statutory licensing regimes such as SFC VATP and VA dealing, advisory, "
+        "management, and custody licensing under the Virtual Asset Services Legislation "
+        "(Amendment) Bill 2026.\n"
+        "- Humanizer Editorial Rule: Ban em dashes, en dashes, AI buzzwords "
+        "(leverage as a verb, rigorous, robust, delve, unlock, elevate, empower, "
+        "seamless, harness, transformative, cutting-edge, landscape, ecosystem, "
+        "navigate, crucial, pivotal), false negatives such as 'It is not X, it is Y', "
+        "and staccato fragments.\n"
         "- Every section must cite concrete mechanisms, instruments, or supervisory "
         "developments drawn from the RSS summaries and regulatory context.\n"
         "- Refer to the jurisdiction only as '{name}'.\n"
@@ -518,7 +607,7 @@ def _gemini_weekly_brief(jurisdiction_name, row, articles, is_weekly_fresh=True)
             "not_permitted",
         )
         if all(str(data.get(k) or "").strip() for k in keys):
-            return {k: str(data[k]).strip() for k in keys}
+            return _humanize_brief({k: str(data[k]).strip() for k in keys})
     except Exception:
         return None
     return None
@@ -572,8 +661,9 @@ def _fallback_brief(jurisdiction, df_row, articles, is_weekly_fresh=True):
     if lead and is_weekly_fresh:
         strategic_upside = (
             f"Market participants in {clean_name} can use this week's supervisory "
-            "publication to time licence applications, sandbox filings, or institutional "
-            "product launches against the stated instrument."
+            "publication to time licence applications or institutional product launches "
+            "against the stated instrument. Optional supervisor sandboxes remain testing "
+            "venues, not mandatory pre-clearance gates."
         )
         friction_risks = (
             "Binding constraints are the capital, custody, AML, and timeline conditions "
@@ -584,7 +674,8 @@ def _fallback_brief(jurisdiction, df_row, articles, is_weekly_fresh=True):
         strategic_upside = (
             f"Until a later {clean_name} notice lands, firms should treat the last "
             f"recorded {latest_date} development as the current licensing perimeter "
-            "for sandbox filings and institutional product launches."
+            "for licence applications and institutional product launches. Optional "
+            "sandbox testing does not replace a statutory licence."
         )
         friction_risks = (
             f"The {latest_date} coverage still sets capital, custody, AML, and "
@@ -602,14 +693,14 @@ def _fallback_brief(jurisdiction, df_row, articles, is_weekly_fresh=True):
         )
 
     scenario, permitted, not_permitted = _use_case_scenario(jurisdiction)
-    return {
+    return _humanize_brief({
         "core_shift": core_shift,
         "strategic_upside": strategic_upside,
         "friction_risks": friction_risks,
         "scenario": scenario,
         "permitted": permitted,
         "not_permitted": not_permitted,
-    }
+    })
 
 
 @st.cache_data(ttl=43200)
@@ -623,9 +714,11 @@ def synthesize_weekly_brief(
         jurisdiction_name, row, articles, is_weekly_fresh=is_weekly_fresh
     )
     if gemini_brief:
-        return gemini_brief
-    return _fallback_brief(
-        jurisdiction_name, row, articles, is_weekly_fresh=is_weekly_fresh
+        return _humanize_brief(gemini_brief)
+    return _humanize_brief(
+        _fallback_brief(
+            jurisdiction_name, row, articles, is_weekly_fresh=is_weekly_fresh
+        )
     )
 
 
@@ -640,17 +733,7 @@ if FPDF is not None:
 
     class RegionalBriefPDF(FPDF):
         def header(self):
-            self.set_font("helvetica", "B", 24)
-            self.set_text_color(238, 242, 246)
-            try:
-                with self.rotation(35, 35, 155):
-                    self.set_xy(35, 155)
-                    self.cell(0, 10, _latin1_safe(PDF_WATERMARK_TEXT))
-            except Exception:
-                self.set_xy(35, 155)
-                self.cell(0, 10, _latin1_safe(PDF_WATERMARK_TEXT))
-            self.set_text_color(0, 0, 0)
-            self.set_xy(self.l_margin, self.t_margin)
+            return
 
         def footer(self):
             self.set_y(-15)
@@ -737,12 +820,13 @@ def build_regional_brief_pdf(
         pdf.multi_cell(0, 6, _latin1_safe("Live RSS Sources"), new_x="LMARGIN", new_y="NEXT")
         pdf.set_font("helvetica", "", 9)
         for article in articles:
-            published = str(
-                article.get("published_display") or article.get("published") or ""
-            ).strip()
-            publisher = str(article.get("publisher") or "").strip()
-            meta = " · ".join(tag for tag in (published, publisher) if tag)
-            line = f"• {article.get('title')}"
+            meta = str(article.get("source_meta") or "").strip()
+            if not meta:
+                meta = _format_source_meta(
+                    article.get("published_display") or article.get("published"),
+                    article.get("publisher"),
+                )
+            line = f"- {article.get('title')}"
             if meta:
                 line += f" ({meta})"
             link = str(article.get("link") or "").strip()
@@ -780,18 +864,20 @@ def build_regional_brief_pdf(
             border="LR", fill=True, new_x="LMARGIN", new_y="NEXT",
         )
 
-        col_w = (pdf.w - pdf.l_margin - pdf.r_margin) / 2
-        y_top = pdf.get_y()
+        left_x = pdf.l_margin
+        col_w = 86
+        gutter = 8
+        row_top_y = pdf.get_y()
 
         def _boundary_column(x_pos, heading, body, heading_rgb):
-            pdf.set_xy(x_pos, y_top)
+            pdf.set_xy(x_pos, row_top_y)
             pdf.set_font("helvetica", "B", 10)
             pdf.set_text_color(*heading_rgb)
             pdf.multi_cell(
                 col_w, 6, _latin1_safe(heading),
-                border="LR", fill=True, new_x="LMARGIN", new_y="NEXT",
+                border="LTR", fill=True, new_x="LMARGIN", new_y="NEXT",
             )
-            pdf.set_x(x_pos)
+            pdf.set_xy(x_pos, pdf.get_y())
             pdf.set_font("helvetica", "", 9)
             pdf.set_text_color(51, 65, 85)
             pdf.multi_cell(
@@ -800,13 +886,36 @@ def build_regional_brief_pdf(
             )
             return pdf.get_y()
 
-        left_y = _boundary_column(
-            pdf.l_margin, "Permitted (Green Light)", brief["permitted"], (22, 101, 52)
+        left_end_y = _boundary_column(
+            left_x, "Permitted (Green Light)", brief["permitted"], (22, 101, 52)
         )
-        right_y = _boundary_column(
-            pdf.l_margin + col_w, "Not Permitted (Red Line)", brief["not_permitted"], (153, 27, 27)
+        pdf.set_xy(left_x + col_w + gutter, row_top_y)
+        right_end_y = _boundary_column(
+            left_x + col_w + gutter,
+            "Not Permitted (Red Line)",
+            brief["not_permitted"],
+            (153, 27, 27),
         )
-        pdf.set_y(max(left_y, right_y))
+        pdf.set_y(max(left_end_y, right_end_y) + 6)
+        _stamp_pdf_watermarks(pdf)
         return bytes(pdf.output())
     except Exception:
         return None
+
+
+def _stamp_pdf_watermarks(pdf):
+    """Stamp the diagonal watermark last so opaque cards cannot clip it."""
+    mark = _latin1_safe(PDF_WATERMARK_TEXT)
+    for page_no in range(1, pdf.page_no() + 1):
+        pdf.page = page_no
+        pdf.set_font("helvetica", "B", 22)
+        pdf.set_text_color(226, 232, 240)
+        text_w = pdf.get_string_width(mark)
+        try:
+            with pdf.rotation(35, 105, 148):
+                pdf.set_xy(105 - (text_w / 2.0), 148)
+                pdf.cell(text_w, 10, mark)
+        except Exception:
+            pdf.set_xy(105 - (text_w / 2.0), 148)
+            pdf.cell(text_w, 10, mark)
+        pdf.set_text_color(0, 0, 0)

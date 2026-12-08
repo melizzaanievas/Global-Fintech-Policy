@@ -1654,10 +1654,10 @@ for tab, region_key in zip(reg_tabs, ["APAC", "USA", "UK", "EU", "LATAM", "MENA"
                     publisher_pills.append(publisher_name)
                 if len(publisher_pills) >= 3:
                     break
-            pills_suffix = " · " + " ".join(publisher_pills) if publisher_pills else ""
+            pills_suffix = " | " + " ".join(publisher_pills) if publisher_pills else ""
             st.markdown(
-                f"**Latest regional fintech update — reviewed {regional_review_date}** "
-                f"· {refresh_window_label} · {weekly_tier_label}{pills_suffix}"
+                f"**Latest regional fintech update - reviewed {regional_review_date}** "
+                f"| {refresh_window_label} | {weekly_tier_label}{pills_suffix}"
             )
             if not is_weekly_fresh:
                 latest_date = "undated"
@@ -1678,25 +1678,27 @@ for tab, region_key in zip(reg_tabs, ["APAC", "USA", "UK", "EU", "LATAM", "MENA"
             ):
                 for weekly_article in weekly_items:
                     article_link = str(weekly_article.get("link") or "").strip()
-                    meta_tags = [
-                        tag
-                        for tag in (
-                            str(
-                                weekly_article.get("published_display")
-                                or weekly_article.get("published")
-                                or ""
-                            ).strip(),
-                            str(weekly_article.get("publisher") or "").strip(),
-                        )
-                        if tag
-                    ]
-                    meta_suffix = f" · {' · '.join(meta_tags)}" if meta_tags else ""
+                    meta_suffix = str(weekly_article.get("source_meta") or "").strip()
+                    if not meta_suffix:
+                        date_part = str(
+                            weekly_article.get("published_display")
+                            or weekly_article.get("published")
+                            or ""
+                        ).strip(" .")
+                        publisher_part = str(
+                            weekly_article.get("publisher") or ""
+                        ).strip(" .")
+                        if date_part and publisher_part:
+                            meta_suffix = f"{date_part} | {publisher_part}"
+                        else:
+                            meta_suffix = date_part or publisher_part
+                    meta_display = f" ({meta_suffix})" if meta_suffix else ""
                     if article_link.startswith("http"):
                         st.markdown(
-                            f"- [{weekly_article['title']}]({article_link}){meta_suffix}"
+                            f"- [{weekly_article['title']}]({article_link}){meta_display}"
                         )
                     else:
-                        st.markdown(f"- {weekly_article['title']}{meta_suffix}")
+                        st.markdown(f"- {weekly_article['title']}{meta_display}")
             st.markdown(
                 f"<div class='brief-insight-card'>"
                 f"<div class='brief-card-title'>📋 Core Regulatory Shift</div>"
