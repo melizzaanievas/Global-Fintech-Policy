@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import calendar
 import json
 import os
 import re
+import time
 import unicodedata
 import urllib.parse
 from datetime import datetime, timedelta, timezone
@@ -12,6 +14,11 @@ from datetime import time as dt_time
 
 import requests
 import streamlit as st
+
+try:
+    from dateutil import parser as date_parser
+except ImportError:
+    date_parser = None
 
 try:
     import feedparser
@@ -122,14 +129,85 @@ def _split_title_publisher(raw_title):
     return title, publisher
 
 
-def _entry_datetime(entry):
-    parsed = entry.get("published_parsed") or entry.get("updated_parsed")
-    if not parsed:
-        return None
-    try:
-        return datetime(*parsed[:6], tzinfo=timezone.utc)
-    except (TypeError, ValueError):
-        return None
+_KEYWORD_STOPWORDS = {
+    "or", "and", "the", "of", "a", "an", "for", "to", "in", "on", "at", "by",
+    "with", "from", "as", "is", "are", "be", "this", "that", "new", "news",
+}
+
+
+def _jurisdiction_keywords(jurisdiction):
+    """Entity and regulator tokens used to keep RSS items on-jurisdiction."""
+    search_terms = JURISDICTION_ALIASES.get(jurisdiction, jurisdiction)
+    blob = f"{jurisdiction} {search_terms}"
+    keywords = []
+    seen = set()
+    for piece in re.split(r"\s+OR\s+|[|/(),]+", str(blob), flags=re.IGNORECASE):
+        token = piece.strip().strip('"').strip("'")
+        if not token:
+            continue
+        lowered = token.lower()
+        if lowered in _KEYWORD_STOPWORDS:
+            continue
+        if len(token) < 2:
+            continue
+        if len(token) == 2 and not token.isupper():
+            continue
+        if lowered in seen:
+            continue
+        seen.add(lowered)
+        keywords.append(token)
+    return keywords
+
+
+def _matches_jurisdiction(article, keywords):
+    if not keywords:
+        return True
+    haystack = " ".join(
+        [
+            str(article.get("title") or ""),
+            str(article.get("summary") or ""),
+            str(article.get("publisher") or ""),
+        ]
+    ).lower()
+    return any(keyword.lower() in haystack for keyword in keywords)
+
+
+def _entry_timestamp(entry):
+    """UTC unix timestamp. Prefer feedparser structs via calendar.timegm."""
+    pub_struct = entry.get("published_parsed") or entry.get("updated_parsed")
+    if pub_struct:
+        try:
+            ts = calendar.timegm(pub_struct)
+            if ts:
+                return float(ts)
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
+        try:
+            parts = tuple(int(x) for x in list(pub_struct)[:6])
+            if len(parts) == 6:
+                padded = parts + (0, 0, -1)
+                ts = calendar.timegm(padded)
+                if ts:
+                    return float(ts)
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
+
+    raw = str(entry.get("published") or entry.get("updated") or "").strip()
+    if raw and date_parser is not None:
+        try:
+            parsed = date_parser.parse(raw, fuzzy=True)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return float(parsed.timestamp())
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+    return None
+
+
+def _format_published_display(ts):
+    if not ts:
+        return ""
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%d %b %Y")
 
 
 def _google_news_rss_url(query):
@@ -139,8 +217,16 @@ def _google_news_rss_url(query):
     )
 
 
-def _fetch_rss_entries(rss_url, max_age_days=None, limit=5):
-    """Fetch RSS entries as {title, publisher, link, published, summary} dicts."""
+def historical_status_banner(latest_date):
+    return (
+        "No new regulatory updates in the past 7 days. Below is a summary of the "
+        f"last recorded developments ({latest_date}) and what they mean for "
+        "current operations."
+    )
+
+
+def _fetch_rss_entries(rss_url, max_age_days=None, limit=5, keywords=None):
+    """Fetch RSS entries as dicts, UTC-filtered, newest first."""
     if feedparser is None or not rss_url:
         return []
     try:
@@ -153,36 +239,37 @@ def _fetch_rss_entries(rss_url, max_age_days=None, limit=5):
     except Exception:
         return []
 
-    cutoff = None
-    if max_age_days is not None:
-        cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
-
+    now_ts = time.time()
     articles = []
     for entry in entries:
-        published_dt = _entry_datetime(entry)
-        if cutoff is not None and (published_dt is None or published_dt < cutoff):
-            continue
+        ts = _entry_timestamp(entry)
+        if max_age_days is not None:
+            if ts is None:
+                continue
+            age_days = (now_ts - ts) / 86400.0
+            if age_days > max_age_days:
+                continue
         title, publisher = _split_title_publisher(entry.get("title"))
         link = str(entry.get("link") or "").strip()
-        published = (
-            published_dt.strftime("%d %b %Y")
-            if published_dt
-            else str(entry.get("published") or entry.get("updated") or "").strip()
-        )
+        published_display = _format_published_display(ts) if ts else ""
         summary = _strip_html(entry.get("summary") or entry.get("description"))
-        if title and link:
-            articles.append(
-                {
-                    "title": title,
-                    "publisher": publisher,
-                    "link": link,
-                    "published": published,
-                    "summary": summary,
-                }
-            )
-        if len(articles) >= limit:
-            break
-    return articles
+        if not (title and link):
+            continue
+        article = {
+            "title": title,
+            "publisher": publisher,
+            "link": link,
+            "published": published_display,
+            "published_display": published_display,
+            "summary": summary,
+            "ts": float(ts or 0.0),
+        }
+        if not _matches_jurisdiction(article, keywords):
+            continue
+        articles.append(article)
+
+    articles.sort(key=lambda item: item.get("ts") or 0.0, reverse=True)
+    return articles[:limit]
 
 
 @st.cache_data(ttl=43200)
@@ -190,30 +277,50 @@ def get_weekly_jurisdiction_news(jurisdiction_name, window_key):
     """3-tier live weekly RSS. Never falls back to static Airtable text."""
     jurisdiction = str(jurisdiction_name or "").strip()
     search_terms = JURISDICTION_ALIASES.get(jurisdiction, jurisdiction)
+    keywords = _jurisdiction_keywords(jurisdiction)
 
     official_rss = REGULATORY_RSS_FEEDS.get(jurisdiction)
     if official_rss:
-        items = _fetch_rss_entries(official_rss, max_age_days=7, limit=5)
+        items = _fetch_rss_entries(
+            official_rss, max_age_days=7, limit=5, keywords=keywords
+        )
         if items:
-            return items, "Official Regulator RSS (Last 7 Days)"
+            return items, "Official Regulator RSS (Last 7 Days)", True
 
     weekly_query = (
         f'"{jurisdiction}" ({search_terms}) '
         "(fintech OR stablecoin OR crypto OR licensing OR regulation OR VASP) when:7d"
     )
     items = _fetch_rss_entries(
-        _google_news_rss_url(weekly_query), max_age_days=7, limit=5
+        _google_news_rss_url(weekly_query),
+        max_age_days=7,
+        limit=5,
+        keywords=keywords,
     )
     if items:
-        return items, "Weekly Regional News (Last 7 Days)"
+        return items, "Weekly Regional News (Last 7 Days)", True
 
     live_query = (
         f"({search_terms}) (fintech OR crypto OR digital asset OR regulation OR policy)"
     )
     items = _fetch_rss_entries(
-        _google_news_rss_url(live_query), max_age_days=None, limit=5
+        _google_news_rss_url(live_query),
+        max_age_days=None,
+        limit=5,
+        keywords=keywords,
     )
-    return items, "Latest Live Regional Feed"
+    if items:
+        latest_date = (
+            items[0].get("published_display")
+            or items[0].get("published")
+            or "undated"
+        )
+        return (
+            items,
+            f"No updates in last 7 days · Last recorded update: {latest_date}",
+            False,
+        )
+    return [], "No live RSS updates available", False
 
 
 def _clean_jurisdiction_name(jurisdiction):
@@ -302,7 +409,7 @@ def _use_case_scenario(jurisdiction):
     )
 
 
-def _gemini_weekly_brief(jurisdiction_name, row, articles):
+def _gemini_weekly_brief(jurisdiction_name, row, articles, is_weekly_fresh=True):
     if genai_sdk is None:
         return None
     api_key = ""
@@ -317,18 +424,43 @@ def _gemini_weekly_brief(jurisdiction_name, row, articles):
 
     clean_name = _clean_jurisdiction_name(jurisdiction_name)
     framework = str((row or {}).get("framework") or "").strip()
+    latest_date = "undated"
+    if articles:
+        latest_date = (
+            articles[0].get("published_display")
+            or articles[0].get("published")
+            or "undated"
+        )
     sources = []
     for idx, article in enumerate(articles[:5], 1):
         sources.append(
-            "[{0}] {1} — {2} ({3})\nSummary: {4}".format(
+            "[{0}] {1} - {2} ({3})\nSummary: {4}".format(
                 idx,
                 article.get("title", ""),
                 article.get("publisher") or "Unknown source",
-                article.get("published") or "undated",
+                article.get("published_display")
+                or article.get("published")
+                or "undated",
                 article.get("summary", ""),
             )
         )
     sources_block = "\n".join(sources) or "No live articles retrieved."
+    if is_weekly_fresh:
+        timeline_rules = (
+            "The sources are from the last 7 days. Summarize this week's "
+            "supervisory developments."
+        )
+        source_heading = "This week's live sources:"
+    else:
+        timeline_rules = (
+            f"There were no qualifying updates in the past 7 days. The sources "
+            f"below are the last recorded developments dated {latest_date}. "
+            "Explicitly summarize what those last recorded updates were and "
+            "what they mean today for licensing, compliance obligations, and "
+            "Permitted versus Prohibited operational boundaries. Do not imply "
+            "the items are from this week."
+        )
+        source_heading = f"Last recorded live sources (dated {latest_date}):"
     prompt = (
         "You are a senior fintech regulatory counsel writing a weekly executive brief "
         "for {name}.\n\n"
@@ -336,14 +468,17 @@ def _gemini_weekly_brief(jurisdiction_name, row, articles):
         "- Never use vague boilerplate such as 'offers a comparatively clear "
         "market-access route' or 'compliance expectations are high'.\n"
         "- Never quote raw article titles.\n"
+        "- Never use em dashes or AI buzzwords such as landscape, delve, robust, "
+        "tapestry, or crucial.\n"
         "- Every section must cite concrete mechanisms, instruments, or supervisory "
         "developments drawn from the RSS summaries and regulatory context.\n"
         "- Refer to the jurisdiction only as '{name}'.\n"
         "- Each field is 2-3 sentences maximum.\n"
         "- Return STRICT JSON only with keys: core_shift, strategic_upside, "
-        "friction_risks, scenario, permitted, not_permitted.\n\n"
+        "friction_risks, scenario, permitted, not_permitted.\n"
+        "- {timeline}\n\n"
         "Regulatory context: {framework}\n\n"
-        "This week's live sources:\n{sources}\n\n"
+        "{source_heading}\n{sources}\n\n"
         "Field definitions:\n"
         "- core_shift: specific regulatory action or supervisory development.\n"
         "- strategic_upside: concrete commercial, licensing, or institutional advantage.\n"
@@ -351,7 +486,13 @@ def _gemini_weekly_brief(jurisdiction_name, row, articles):
         "- scenario: 1-2 sentence operational setup naming entity, product, regulator.\n"
         "- permitted: concrete activity explicitly green-lighted.\n"
         "- not_permitted: concrete activity blocked or triggering enforcement."
-    ).format(name=clean_name, framework=framework or "Not provided.", sources=sources_block)
+    ).format(
+        name=clean_name,
+        timeline=timeline_rules,
+        framework=framework or "Not provided.",
+        source_heading=source_heading,
+        sources=sources_block,
+    )
 
     try:
         from google.genai import types as genai_types
@@ -383,7 +524,7 @@ def _gemini_weekly_brief(jurisdiction_name, row, articles):
     return None
 
 
-def _fallback_brief(jurisdiction, df_row, articles):
+def _fallback_brief(jurisdiction, df_row, articles, is_weekly_fresh=True):
     row = df_row if isinstance(df_row, dict) else {}
     clean_name = _clean_jurisdiction_name(jurisdiction)
     framework = str(row.get("framework") or "").strip().rstrip(".")
@@ -394,12 +535,29 @@ def _fallback_brief(jurisdiction, df_row, articles):
         if len(summaries) > 1
         else ""
     )
+    latest_date = "undated"
+    if articles:
+        latest_date = (
+            articles[0].get("published_display")
+            or articles[0].get("published")
+            or "undated"
+        )
     if lead:
-        core_shift = lead
-        if framework:
-            core_shift = f"{lead} {framework}."
-        if second:
-            core_shift = f"{core_shift} {second}"
+        if is_weekly_fresh:
+            core_shift = lead
+            if framework:
+                core_shift = f"{lead} {framework}."
+            if second:
+                core_shift = f"{core_shift} {second}"
+        else:
+            core_shift = (
+                f"No new regulatory publications landed in the past 7 days. "
+                f"The last recorded development ({latest_date}) was: {lead} "
+                "Those facts still govern licensing, custody, and onboarding until "
+                "a later supervisor notice supersedes them."
+            )
+            if second:
+                core_shift = f"{core_shift} {second}"
     elif framework:
         core_shift = (
             f"{framework}. No new supervisory publications surfaced in the seven-day "
@@ -411,7 +569,7 @@ def _fallback_brief(jurisdiction, df_row, articles):
             "window; monitor the official supervisor feed for the next cycle."
         )
 
-    if lead:
+    if lead and is_weekly_fresh:
         strategic_upside = (
             f"Market participants in {clean_name} can use this week's supervisory "
             "publication to time licence applications, sandbox filings, or institutional "
@@ -421,6 +579,17 @@ def _fallback_brief(jurisdiction, df_row, articles):
             "Binding constraints are the capital, custody, AML, and timeline conditions "
             "stated in the live coverage; delayed filings or incomplete reserve evidence "
             "can freeze onboarding."
+        )
+    elif lead:
+        strategic_upside = (
+            f"Until a later {clean_name} notice lands, firms should treat the last "
+            f"recorded {latest_date} development as the current licensing perimeter "
+            "for sandbox filings and institutional product launches."
+        )
+        friction_risks = (
+            f"The {latest_date} coverage still sets capital, custody, AML, and "
+            "timeline conditions. Delayed filings or incomplete reserve evidence can "
+            "freeze onboarding even though no 7-day update issued."
         )
     else:
         strategic_upside = (
@@ -444,14 +613,20 @@ def _fallback_brief(jurisdiction, df_row, articles):
 
 
 @st.cache_data(ttl=43200)
-def synthesize_weekly_brief(jurisdiction_name, window_key, news_items, df_row=None):
+def synthesize_weekly_brief(
+    jurisdiction_name, window_key, news_items, df_row=None, is_weekly_fresh=True
+):
     """Gemini synthesis with fact-extractive fallback. window_key buckets the cache."""
     articles = list(news_items or [])
     row = df_row if isinstance(df_row, dict) else {}
-    gemini_brief = _gemini_weekly_brief(jurisdiction_name, row, articles)
+    gemini_brief = _gemini_weekly_brief(
+        jurisdiction_name, row, articles, is_weekly_fresh=is_weekly_fresh
+    )
     if gemini_brief:
         return gemini_brief
-    return _fallback_brief(jurisdiction_name, row, articles)
+    return _fallback_brief(
+        jurisdiction_name, row, articles, is_weekly_fresh=is_weekly_fresh
+    )
 
 
 def _latin1_safe(text):
@@ -508,7 +683,15 @@ def _pdf_callout(pdf, heading, body, fill_rgb, border_rgb, title_rgb):
     pdf.ln(3)
 
 
-def build_regional_brief_pdf(jurisdiction, df_row, articles, brief, review_date, tier_label=""):
+def build_regional_brief_pdf(
+    jurisdiction,
+    df_row,
+    articles,
+    brief,
+    review_date,
+    tier_label="",
+    is_weekly_fresh=True,
+):
     if RegionalBriefPDF is None:
         return None
     try:
@@ -530,6 +713,23 @@ def build_regional_brief_pdf(jurisdiction, df_row, articles, brief, review_date,
         if tier_label:
             subtitle += f" | {tier_label}"
         pdf.multi_cell(0, 5, _latin1_safe(subtitle), new_x="LMARGIN", new_y="NEXT")
+        if not is_weekly_fresh:
+            latest_date = "undated"
+            if articles:
+                latest_date = (
+                    articles[0].get("published_display")
+                    or articles[0].get("published")
+                    or "undated"
+                )
+            pdf.ln(2)
+            pdf.set_fill_color(255, 247, 237)
+            pdf.set_draw_color(253, 186, 116)
+            pdf.set_text_color(154, 52, 18)
+            pdf.set_font("helvetica", "", 9)
+            pdf.multi_cell(
+                0, 5, _latin1_safe(historical_status_banner(latest_date)),
+                border=1, fill=True, new_x="LMARGIN", new_y="NEXT",
+            )
         pdf.ln(3)
 
         pdf.set_font("helvetica", "B", 11)
@@ -537,7 +737,9 @@ def build_regional_brief_pdf(jurisdiction, df_row, articles, brief, review_date,
         pdf.multi_cell(0, 6, _latin1_safe("Live RSS Sources"), new_x="LMARGIN", new_y="NEXT")
         pdf.set_font("helvetica", "", 9)
         for article in articles:
-            published = str(article.get("published") or "").strip()
+            published = str(
+                article.get("published_display") or article.get("published") or ""
+            ).strip()
             publisher = str(article.get("publisher") or "").strip()
             meta = " · ".join(tag for tag in (published, publisher) if tag)
             line = f"• {article.get('title')}"

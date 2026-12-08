@@ -1630,11 +1630,15 @@ for tab, region_key in zip(reg_tabs, ["APAC", "USA", "UK", "EU", "LATAM", "MENA"
                         st.markdown(f"**Scope:** {regional_meta['jurisdiction_scope']}")
                         st.markdown(f"**Official starting point:** [{regional_meta['official_source']}]({regional_meta['official_source']})")
             refresh_window_key, refresh_window_label, refresh_timestamp = get_refresh_window_key()
-            weekly_items, weekly_tier_label = get_weekly_jurisdiction_news(
+            weekly_items, weekly_tier_label, is_weekly_fresh = get_weekly_jurisdiction_news(
                 jur["name"], refresh_window_key
             )
             regional_brief = synthesize_weekly_brief(
-                jur["name"], refresh_window_key, weekly_items, jur
+                jur["name"],
+                refresh_window_key,
+                weekly_items,
+                jur,
+                is_weekly_fresh=is_weekly_fresh,
             )
             publisher_pills = []
             seen_publishers = set()
@@ -1655,6 +1659,19 @@ for tab, region_key in zip(reg_tabs, ["APAC", "USA", "UK", "EU", "LATAM", "MENA"
                 f"**Latest regional fintech update — reviewed {regional_review_date}** "
                 f"· {refresh_window_label} · {weekly_tier_label}{pills_suffix}"
             )
+            if not is_weekly_fresh:
+                latest_date = "undated"
+                if weekly_items:
+                    latest_date = (
+                        weekly_items[0].get("published_display")
+                        or weekly_items[0].get("published")
+                        or "undated"
+                    )
+                st.warning(
+                    "No new regulatory updates in the past 7 days. Below is a summary "
+                    f"of the last recorded developments ({latest_date}) and what they "
+                    "mean for current operations."
+                )
             with st.expander(
                 f"📰 View All Verified Weekly Sources ({len(weekly_items)})",
                 expanded=False,
@@ -1664,7 +1681,11 @@ for tab, region_key in zip(reg_tabs, ["APAC", "USA", "UK", "EU", "LATAM", "MENA"
                     meta_tags = [
                         tag
                         for tag in (
-                            str(weekly_article.get("published") or "").strip(),
+                            str(
+                                weekly_article.get("published_display")
+                                or weekly_article.get("published")
+                                or ""
+                            ).strip(),
                             str(weekly_article.get("publisher") or "").strip(),
                         )
                         if tag
@@ -1708,7 +1729,13 @@ for tab, region_key in zip(reg_tabs, ["APAC", "USA", "UK", "EU", "LATAM", "MENA"
                 unsafe_allow_html=True,
             )
             weekly_pdf_bytes = build_regional_brief_pdf(
-                jur["name"], jur, weekly_items, regional_brief, regional_review_date, weekly_tier_label
+                jur["name"],
+                jur,
+                weekly_items,
+                regional_brief,
+                regional_review_date,
+                weekly_tier_label,
+                is_weekly_fresh=is_weekly_fresh,
             )
             if weekly_pdf_bytes:
                 pdf_slug = re.sub(r"[^A-Za-z0-9]+", "_", jur["name"]).strip("_") or "region"
