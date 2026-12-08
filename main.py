@@ -24,6 +24,7 @@ def _ensure_cgi_compat():
 _ensure_cgi_compat()
 
 import os
+import re
 import xml.etree.ElementTree as ET
 from html import escape
 import pandas as pd
@@ -34,6 +35,12 @@ import streamlit as st
 from datetime import datetime, timedelta
 from urllib.parse import quote
 from external_baseline import POLICY_BASELINE, FRIENDLINESS_BASELINE
+from news_fetcher import (
+    get_refresh_window_key,
+    get_weekly_jurisdiction_news,
+    synthesize_weekly_brief,
+    build_regional_brief_pdf,
+)
 
 # ── Page config ───────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -104,6 +111,24 @@ st.markdown("""
 .sidebar-nav-link { display:block; padding:7px 9px; margin:3px 0; border-radius:5px; color:#334155 !important; font-size:0.86rem; text-decoration:none !important; }
 .sidebar-nav-link:hover { background:#E2E8F0; color:#1D4ED8 !important; }
 .dashboard-anchor { scroll-margin-top:16px; height:0; }
+.brief-insight-card { width:100%; box-sizing:border-box; background:#F1F5F9; border:1px solid #E2E8F0; border-left:4px solid #0284C7; border-radius:10px; padding:16px 20px; margin-bottom:12px; }
+.brief-grid-2col { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:12px; }
+.brief-opp-card { background:#F0FDF4; border:1px solid #BBF7D0; border-radius:10px; padding:16px; }
+.brief-risk-card { background:#FEF2F2; border:1px solid #FECACA; border-radius:10px; padding:16px; }
+.brief-usecase-card { width:100%; box-sizing:border-box; background:#EEF2FF; border:1px solid #C7D2FE; border-radius:10px; padding:16px 20px; margin-bottom:14px; }
+.brief-permit-card { background:#ECFDF5; border:1px solid #A7F3D0; border-radius:10px; padding:16px; }
+.brief-prohibit-card { background:#FEF2F2; border:1px solid #FECACA; border-radius:10px; padding:16px; }
+.brief-card-title { font-weight:700; font-size:0.95rem; margin-bottom:6px; }
+.brief-insight-card .brief-card-title { color:#0F172A; }
+.brief-opp-card .brief-card-title { color:#166534; }
+.brief-risk-card .brief-card-title { color:#991B1B; }
+.brief-usecase-card .brief-card-title { color:#3730A3; }
+.brief-permit-card .brief-card-title { color:#166534; }
+.brief-prohibit-card .brief-card-title { color:#991B1B; }
+.brief-card-body { color:#334155; font-size:0.9rem; line-height:1.55; }
+@media (max-width: 768px) {
+    .brief-grid-2col { grid-template-columns:1fr; }
+}
 @media (max-width: 600px) {
     .executive-banner { padding:17px 17px 19px 17px; }
     .executive-banner .executive-title { font-size:1.58rem; margin-bottom:16px; }
@@ -1395,6 +1420,16 @@ available_hubs = ["All"] + sorted(
 # The hub list is database-driven: it is rebuilt from the normalized dataframe
 # on every Streamlit rerun, including after an approved Airtable submission.
 st.sidebar.header("🎛️ Dashboard Controls")
+st.sidebar.caption(
+    "News briefings refresh automatically at 08:30 and 17:30 Hong Kong Time."
+)
+if st.sidebar.button(
+    "🔄 Force Refresh News",
+    help="Clear the cached RSS news and weekly brief synthesis, then reload now.",
+):
+    get_weekly_jurisdiction_news.clear()
+    synthesize_weekly_brief.clear()
+    st.rerun()
 with st.sidebar.expander("🔎 Filter Intelligence", expanded=True):
     selected_geo = st.selectbox("Select Jurisdiction:", available_hubs)
     selected_jurisdiction = selected_geo
@@ -1594,16 +1629,96 @@ for tab, region_key in zip(reg_tabs, ["APAC", "USA", "UK", "EU", "LATAM", "MENA"
                         st.markdown(f"**Status:** {regional_meta['implementation_status']}")
                         st.markdown(f"**Scope:** {regional_meta['jurisdiction_scope']}")
                         st.markdown(f"**Official starting point:** [{regional_meta['official_source']}]({regional_meta['official_source']})")
-            regional_news_title, regional_news_url = jurisdiction_update(jur["name"])
-            update_link = (
-                f"[{regional_news_title}]({regional_news_url})"
-                if regional_news_url
-                else regional_news_title
+            refresh_window_key, refresh_window_label, refresh_timestamp = get_refresh_window_key()
+            weekly_items, weekly_tier_label = get_weekly_jurisdiction_news(
+                jur["name"], refresh_window_key
             )
+            regional_brief = synthesize_weekly_brief(
+                jur["name"], refresh_window_key, weekly_items, jur
+            )
+            publisher_pills = []
+            seen_publishers = set()
+            for weekly_article in weekly_items:
+                publisher_name = str(weekly_article.get("publisher") or "").strip()
+                article_link = str(weekly_article.get("link") or "").strip()
+                if not publisher_name or publisher_name in seen_publishers:
+                    continue
+                seen_publishers.add(publisher_name)
+                if article_link.startswith("http"):
+                    publisher_pills.append(f"[{publisher_name} ↗]({article_link})")
+                else:
+                    publisher_pills.append(publisher_name)
+                if len(publisher_pills) >= 3:
+                    break
+            pills_suffix = " · " + " ".join(publisher_pills) if publisher_pills else ""
             st.markdown(
-                f"- **Latest regional fintech update — reviewed {regional_review_date}:** "
-                f"{update_link}"
+                f"**Latest regional fintech update — reviewed {regional_review_date}** "
+                f"· {refresh_window_label} · {weekly_tier_label}{pills_suffix}"
             )
+            with st.expander(
+                f"📰 View All Verified Weekly Sources ({len(weekly_items)})",
+                expanded=False,
+            ):
+                for weekly_article in weekly_items:
+                    article_link = str(weekly_article.get("link") or "").strip()
+                    meta_tags = [
+                        tag
+                        for tag in (
+                            str(weekly_article.get("published") or "").strip(),
+                            str(weekly_article.get("publisher") or "").strip(),
+                        )
+                        if tag
+                    ]
+                    meta_suffix = f" · {' · '.join(meta_tags)}" if meta_tags else ""
+                    if article_link.startswith("http"):
+                        st.markdown(
+                            f"- [{weekly_article['title']}]({article_link}){meta_suffix}"
+                        )
+                    else:
+                        st.markdown(f"- {weekly_article['title']}{meta_suffix}")
+            st.markdown(
+                f"<div class='brief-insight-card'>"
+                f"<div class='brief-card-title'>📋 Core Regulatory Shift</div>"
+                f"<div class='brief-card-body'>{escape(regional_brief['core_shift'])}</div>"
+                f"</div>"
+                f"<div class='brief-grid-2col'>"
+                f"<div class='brief-opp-card'>"
+                f"<div class='brief-card-title'>🚀 Strategic Upside</div>"
+                f"<div class='brief-card-body'>{escape(regional_brief['strategic_upside'])}</div>"
+                f"</div>"
+                f"<div class='brief-risk-card'>"
+                f"<div class='brief-card-title'>⚠️ Key Friction &amp; Regulatory Risks</div>"
+                f"<div class='brief-card-body'>{escape(regional_brief['friction_risks'])}</div>"
+                f"</div>"
+                f"</div>"
+                f"<div class='brief-usecase-card'>"
+                f"<div class='brief-card-title'>⚖️ Applied Boundary Test: Permitted vs. Prohibited</div>"
+                f"<div class='brief-card-body'>{escape(regional_brief['scenario'])}</div>"
+                f"<div class='brief-grid-2col' style='margin-top:10px;margin-bottom:0'>"
+                f"<div class='brief-permit-card'>"
+                f"<div class='brief-card-title'>✅ Permitted (Green Light)</div>"
+                f"<div class='brief-card-body'>{escape(regional_brief['permitted'])}</div>"
+                f"</div>"
+                f"<div class='brief-prohibit-card'>"
+                f"<div class='brief-card-title'>🚫 Not Permitted (Red Line)</div>"
+                f"<div class='brief-card-body'>{escape(regional_brief['not_permitted'])}</div>"
+                f"</div>"
+                f"</div>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+            weekly_pdf_bytes = build_regional_brief_pdf(
+                jur["name"], jur, weekly_items, regional_brief, regional_review_date, weekly_tier_label
+            )
+            if weekly_pdf_bytes:
+                pdf_slug = re.sub(r"[^A-Za-z0-9]+", "_", jur["name"]).strip("_") or "region"
+                st.download_button(
+                    label="📄 Download Weekly Region Brief (PDF)",
+                    data=weekly_pdf_bytes,
+                    file_name=f"{pdf_slug}_weekly_brief.pdf",
+                    mime="application/pdf",
+                    key=f"weekly_brief_pdf_{region_key}_{pdf_slug}",
+                )
         st.markdown("---")
         st.markdown("##### 📰 Latest Regional News *(live, cached 1 h)*")
         with st.spinner("Fetching news…"):

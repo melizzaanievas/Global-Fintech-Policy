@@ -3,7 +3,7 @@ pandas==3.0.5
 plotly==6.9.0
 requests==2.34.2
 streamlit==1.60.0
-feedparser==6.0.10
+feedparser>=6.0.11
 legacy-cgi==2.6.4; python_version >= "3.13"
 fpdf2>=2.7.9
-google-generativeai>=0.8.3
+google-genai>=1.0.0
