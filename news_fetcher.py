@@ -80,15 +80,10 @@ PDF_FOOTER_PREFIX = (
     "Author: Melizza Anievas | "
 )
 PDF_LINKEDIN_URL = "https://www.linkedin.com/in/melizza-anievas"
-NEWS_CACHE_VERSION = "v6"
+NEWS_CACHE_VERSION = "v7"
 GOOGLE_TOPIC_TERMS = (
-    "fintech OR tokenization OR tokenisation OR \"virtual asset\" OR "
-    "\"virtual assets\" OR \"digital asset\" OR \"digital assets\" OR "
-    "stablecoin OR VASP OR VATP"
-)
-GOOGLE_NEGATIVE_EXCLUSIONS = (
-    '-SIX -TWINT -hackathon -game -"The Sandbox" -"carried interest" '
-    '-"credit card" -"bonus claim"'
+    '"virtual asset" OR "digital asset" OR stablecoin OR tokenization '
+    "OR tokenisation OR fintech"
 )
 TRACKED_TOPIC_KEYWORDS = [
     "fintech",
@@ -105,6 +100,7 @@ TRACKED_TOPIC_KEYWORDS = [
     "cbdc",
     "on-chain",
     "crypto",
+    "custody",
 ]
 NEGATIVE_TITLE_EXCLUSIONS = [
     "carried interest",
@@ -113,6 +109,7 @@ NEGATIVE_TITLE_EXCLUSIONS = [
     "yuan tender",
     "creative minds",
     "twint",
+    "six and twint",
 ]
 _LEGISLATIVE_KEYWORDS = (
     "legco",
@@ -239,6 +236,9 @@ def _jurisdiction_keywords(jurisdiction):
 
 
 def _is_noise_article(article):
+    title_l = str(article.get("title") or "").lower()
+    if any(term in title_l for term in NEGATIVE_TITLE_EXCLUSIONS):
+        return True
     haystack = " ".join(
         [
             str(article.get("title") or ""),
@@ -246,34 +246,36 @@ def _is_noise_article(article):
             str(article.get("publisher") or ""),
         ]
     ).lower()
-    title_l = str(article.get("title") or "").lower()
-    if any(term in title_l for term in NEGATIVE_TITLE_EXCLUSIONS):
-        return True
     return any(re.search(rf"\b{re.escape(term)}\b", haystack) for term in _NOISE_KEYWORDS)
 
 
-def _matches_tracked_topic(article):
-    haystack = (
-        str(article.get("title") or "") + " " + str(article.get("summary") or "")
+def _article_haystack(article):
+    return (
+        f"{article.get('title') or ''} {article.get('summary') or ''}"
     ).lower()
+
+
+def _matches_tracked_topic(article):
+    haystack = _article_haystack(article)
     return any(keyword in haystack for keyword in TRACKED_TOPIC_KEYWORDS)
 
 
-def _matches_jurisdiction(article, keywords):
-    if _is_noise_article(article):
-        return False
-    if not _matches_tracked_topic(article):
-        return False
-    haystack = " ".join(
-        [
-            str(article.get("title") or ""),
-            str(article.get("summary") or ""),
-        ]
-    ).lower()
+def _matches_jurisdiction_alias(article, keywords):
+    haystack = _article_haystack(article)
     match_terms = list(keywords or []) + list(_LEGISLATIVE_KEYWORDS)
     if not match_terms:
         return True
-    return any(keyword.lower() in haystack for keyword in match_terms)
+    return any(str(keyword).lower() in haystack for keyword in match_terms)
+
+
+def _matches_jurisdiction(article, keywords, official_feed=False):
+    if _is_noise_article(article):
+        return False
+    if official_feed:
+        return True
+    if not _matches_tracked_topic(article):
+        return False
+    return _matches_jurisdiction_alias(article, keywords)
 
 
 def _clean_rss_text(text):
@@ -374,8 +376,16 @@ def _format_published_display(ts):
 def _google_news_rss_url(query):
     return (
         "https://news.google.com/rss/search?q="
-        f"{urllib.parse.quote(query)}&hl=en-US&gl=US&ceid=US:en&scoring=n"
+        f"{urllib.parse.quote_plus(query)}&hl=en-US&gl=US&ceid=US:en&scoring=n"
     )
+
+
+def _simple_google_query(jurisdiction, when_7d=False):
+    name = _clean_jurisdiction_name(jurisdiction) or str(jurisdiction or "").strip()
+    query = f'{name} ({GOOGLE_TOPIC_TERMS})'
+    if when_7d:
+        query = f"{query} when:7d"
+    return query
 
 
 def _focused_entity_query(jurisdiction, search_terms):
@@ -409,7 +419,14 @@ def historical_status_banner(latest_date):
     )
 
 
-def _fetch_rss_entries(rss_url, max_age_days=None, limit=5, keywords=None):
+def _fetch_rss_entries(
+    rss_url,
+    max_age_days=None,
+    limit=5,
+    keywords=None,
+    official_feed=False,
+    allow_unfiltered_fallback=False,
+):
     """Fetch RSS entries as dicts, UTC-filtered, newest first."""
     if feedparser is None or not rss_url:
         return []
@@ -438,6 +455,18 @@ def _fetch_rss_entries(rss_url, max_age_days=None, limit=5, keywords=None):
         publisher = _clean_publisher(publisher)
         link = str(entry.get("link") or "").strip()
         published_display = _format_published_display(ts) if ts else ""
+        if not published_display and ts:
+            published_display = _format_published_display(ts)
+        if not published_display:
+            raw_date = str(entry.get("published") or entry.get("updated") or "").strip()
+            if raw_date and date_parser is not None:
+                try:
+                    parsed = date_parser.parse(raw_date, fuzzy=True)
+                    published_display = parsed.strftime("%d %b %Y")
+                except (TypeError, ValueError, OverflowError, OSError):
+                    published_display = raw_date[:20]
+            elif raw_date:
+                published_display = raw_date[:20]
         summary = _clean_rss_text(
             _strip_html(entry.get("summary") or entry.get("description"))
         )
@@ -453,34 +482,43 @@ def _fetch_rss_entries(rss_url, max_age_days=None, limit=5, keywords=None):
             "summary": summary,
             "ts": float(ts or 0.0),
         }
-        if not _matches_jurisdiction(article, keywords):
-            continue
         articles.append(article)
 
     articles.sort(key=lambda item: item.get("ts") or 0.0, reverse=True)
-    return articles[:limit]
+    matched = [
+        article
+        for article in articles
+        if _matches_jurisdiction(
+            article, keywords, official_feed=official_feed
+        )
+    ]
+    selected = matched
+    if not selected and allow_unfiltered_fallback:
+        selected = [
+            article for article in articles if not _is_noise_article(article)
+        ] or articles
+    return selected[:limit]
 
 
 @st.cache_data(ttl=43200)
 def get_weekly_jurisdiction_news(jurisdiction_name, window_key):
     """3-tier live weekly RSS. Never falls back to static Airtable text."""
     jurisdiction = str(jurisdiction_name or "").strip()
-    search_terms = JURISDICTION_ALIASES.get(jurisdiction, jurisdiction)
     keywords = _jurisdiction_keywords(jurisdiction)
 
     official_rss = REGULATORY_RSS_FEEDS.get(jurisdiction)
     if official_rss:
         items = _fetch_rss_entries(
-            official_rss, max_age_days=7, limit=5, keywords=keywords
+            official_rss,
+            max_age_days=7,
+            limit=5,
+            keywords=keywords,
+            official_feed=True,
         )
         if items:
             return items, "Official Regulator RSS (Last 7 Days)", True
 
-    grouped_query = (
-        f'("{jurisdiction}" OR {search_terms}) ({GOOGLE_TOPIC_TERMS}) '
-        f"{GOOGLE_NEGATIVE_EXCLUSIONS}"
-    )
-    weekly_query = f"{grouped_query} when:7d"
+    weekly_query = _simple_google_query(jurisdiction, when_7d=True)
     items = _fetch_rss_entries(
         _google_news_rss_url(weekly_query),
         max_age_days=7,
@@ -490,19 +528,23 @@ def get_weekly_jurisdiction_news(jurisdiction_name, window_key):
     if items:
         return items, "Weekly Regional News (Last 7 Days)", True
 
-    live_query = grouped_query
+    live_query = _simple_google_query(jurisdiction, when_7d=False)
     items = _fetch_rss_entries(
         _google_news_rss_url(live_query),
         max_age_days=None,
         limit=5,
         keywords=keywords,
+        allow_unfiltered_fallback=True,
     )
     if items:
         latest_date = (
             items[0].get("published_display")
             or items[0].get("published")
-            or "undated"
+            or items[0].get("source_meta")
+            or ""
         )
+        if not latest_date:
+            latest_date = datetime.now(timezone.utc).strftime("%d %b %Y")
         return (
             items,
             f"No updates in last 7 days | Last recorded update: {latest_date}",
