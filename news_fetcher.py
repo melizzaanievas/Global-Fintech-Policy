@@ -80,14 +80,11 @@ PDF_FOOTER_PREFIX = (
     "Author: Melizza Anievas | "
 )
 PDF_LINKEDIN_URL = "https://www.linkedin.com/in/melizza-anievas"
-NEWS_CACHE_VERSION = "v2"
+NEWS_CACHE_VERSION = "v4"
 GOOGLE_TOPIC_TERMS = (
-    "ordinance OR bill OR LegCo OR licensing OR custody OR stablecoin OR "
-    'VASP OR "virtual asset" OR fintech'
+    '"virtual asset" OR stablecoin OR licensing OR custody OR bill OR ordinance'
 )
-GOOGLE_NEGATIVE_EXCLUSIONS = (
-    '-SIX -TWINT -"Creative Minds" -hackathon -game -"The Sandbox"'
-)
+GOOGLE_NEGATIVE_EXCLUSIONS = "-SIX -TWINT -hackathon -game"
 _LEGISLATIVE_KEYWORDS = (
     "legco",
     "gazetted",
@@ -168,6 +165,14 @@ def _split_title_publisher(raw_title):
             title = head.strip()
             publisher = tail.strip()
     return title, publisher
+
+
+def _clean_publisher(publisher):
+    pub = _clean_rss_text(publisher)
+    if pub.lower().startswith("http"):
+        netloc = urllib.parse.urlparse(pub).netloc.replace("www.", "")
+        return netloc or pub
+    return pub
 
 
 _KEYWORD_STOPWORDS = {
@@ -266,6 +271,27 @@ def _humanize_brief(brief):
     return {key: _humanize_text(value) for key, value in (brief or {}).items()}
 
 
+def _normalize_brief(brief):
+    data = dict(brief or {})
+    aliases = {
+        "what_changed": ("what_changed", "core_shift"),
+        "who_benefits": ("who_benefits", "strategic_upside"),
+        "compliance_hurdles": ("compliance_hurdles", "friction_risks"),
+        "scenario": ("scenario",),
+        "allowed": ("allowed", "permitted"),
+        "not_allowed": ("not_allowed", "not_permitted"),
+    }
+    normalized = {}
+    for key, options in aliases.items():
+        value = ""
+        for option in options:
+            value = str(data.get(option) or "").strip()
+            if value:
+                break
+        normalized[key] = value
+    return normalized
+
+
 def _entry_timestamp(entry):
     """UTC unix timestamp. Prefer feedparser structs via calendar.timegm."""
     pub_struct = entry.get("published_parsed") or entry.get("updated_parsed")
@@ -307,8 +333,31 @@ def _format_published_display(ts):
 def _google_news_rss_url(query):
     return (
         "https://news.google.com/rss/search?q="
-        f"{urllib.parse.quote(query)}&hl=en-US&gl=US&ceid=US:en"
+        f"{urllib.parse.quote(query)}&hl=en-US&gl=US&ceid=US:en&scoring=n"
     )
+
+
+def _focused_entity_query(jurisdiction, search_terms):
+    clean = _clean_jurisdiction_name(jurisdiction) or str(jurisdiction or "").strip()
+    tokens = [f'"{clean}"'] if clean else []
+    seen = {clean.lower()} if clean else set()
+    blob = f"{jurisdiction} {search_terms}"
+    for piece in re.split(r"\s+OR\s+|[|/(),]+", str(blob), flags=re.IGNORECASE):
+        token = piece.strip().strip('"').strip("'")
+        if not token:
+            continue
+        lowered = token.lower()
+        if lowered in seen or lowered in _KEYWORD_STOPWORDS:
+            continue
+        if len(token) > 24 and " " in token:
+            continue
+        seen.add(lowered)
+        tokens.append(token)
+        if len(tokens) >= 6:
+            break
+    if "hong kong" in str(jurisdiction).lower() and "LegCo" not in tokens:
+        tokens.append("LegCo")
+    return " OR ".join(tokens) or f'"{jurisdiction}"'
 
 
 def historical_status_banner(latest_date):
@@ -345,7 +394,7 @@ def _fetch_rss_entries(rss_url, max_age_days=None, limit=5, keywords=None):
                 continue
         title, publisher = _split_title_publisher(entry.get("title"))
         title = _clean_rss_text(title)
-        publisher = _clean_rss_text(publisher)
+        publisher = _clean_publisher(publisher)
         link = str(entry.get("link") or "").strip()
         published_display = _format_published_display(ts) if ts else ""
         summary = _clean_rss_text(
@@ -386,9 +435,9 @@ def get_weekly_jurisdiction_news(jurisdiction_name, window_key):
         if items:
             return items, "Official Regulator RSS (Last 7 Days)", True
 
+    entity_query = _focused_entity_query(jurisdiction, search_terms)
     grouped_query = (
-        f'("{jurisdiction}" OR {search_terms}) ({GOOGLE_TOPIC_TERMS}) '
-        f"{GOOGLE_NEGATIVE_EXCLUSIONS}"
+        f"({entity_query}) ({GOOGLE_TOPIC_TERMS}) {GOOGLE_NEGATIVE_EXCLUSIONS}"
     )
     weekly_query = f"{grouped_query} when:7d"
     items = _fetch_rss_entries(
@@ -560,7 +609,7 @@ def _gemini_weekly_brief(jurisdiction_name, row, articles, is_weekly_fresh=True)
             f"below are the last recorded developments dated {latest_date}. "
             "Explicitly summarize what those last recorded updates were and "
             "what they mean today for licensing, compliance obligations, and "
-            "Permitted versus Prohibited operational boundaries. Do not imply "
+            "Allowed versus Not Allowed operational boundaries. Do not imply "
             "the items are from this week."
         )
         source_heading = f"Last recorded live sources (dated {latest_date}):"
@@ -568,6 +617,9 @@ def _gemini_weekly_brief(jurisdiction_name, row, articles, is_weekly_fresh=True)
         "You are a senior fintech regulatory counsel writing a weekly executive brief "
         "for {name}.\n\n"
         "Rules:\n"
+        "- Write plain, concrete executive prose. 2-3 sentences per section.\n"
+        "- Cite exact bill names, licence categories, exemptions, or regulatory "
+        "bodies from the ingested RSS items. Zero abstract filler.\n"
         "- Never use vague boilerplate such as 'offers a comparatively clear "
         "market-access route' or 'compliance expectations are high'.\n"
         "- Never quote raw article titles.\n"
@@ -582,22 +634,19 @@ def _gemini_weekly_brief(jurisdiction_name, row, articles, is_weekly_fresh=True)
         "seamless, harness, transformative, cutting-edge, landscape, ecosystem, "
         "navigate, crucial, pivotal), false negatives such as 'It is not X, it is Y', "
         "and staccato fragments.\n"
-        "- Every section must cite concrete mechanisms, instruments, or supervisory "
-        "developments drawn from the RSS summaries and regulatory context.\n"
         "- Refer to the jurisdiction only as '{name}'.\n"
-        "- Each field is 2-3 sentences maximum.\n"
-        "- Return STRICT JSON only with keys: core_shift, strategic_upside, "
-        "friction_risks, scenario, permitted, not_permitted.\n"
+        "- Return STRICT JSON only with keys: what_changed, who_benefits, "
+        "compliance_hurdles, scenario, allowed, not_allowed.\n"
         "- {timeline}\n\n"
         "Regulatory context: {framework}\n\n"
         "{source_heading}\n{sources}\n\n"
         "Field definitions:\n"
-        "- core_shift: specific regulatory action or supervisory development.\n"
-        "- strategic_upside: concrete commercial, licensing, or institutional advantage.\n"
-        "- friction_risks: specific obligations, capital/custody hurdles, or enforcement.\n"
+        "- what_changed: specific bill, circular, or supervisory development.\n"
+        "- who_benefits: who can act and how, citing the licence or exemption.\n"
+        "- compliance_hurdles: specific obligations, capital/custody hurdles, or enforcement.\n"
         "- scenario: 1-2 sentence operational setup naming entity, product, regulator.\n"
-        "- permitted: concrete activity explicitly green-lighted.\n"
-        "- not_permitted: concrete activity blocked or triggering enforcement."
+        "- allowed: concrete activity that is licensed or expressly permitted.\n"
+        "- not_allowed: concrete activity that is unlicensed or triggers enforcement."
     ).format(
         name=clean_name,
         timeline=timeline_rules,
@@ -621,16 +670,17 @@ def _gemini_weekly_brief(jurisdiction_name, row, articles, is_weekly_fresh=True)
         if text.startswith("```"):
             text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text).strip()
         data = json.loads(text)
+        normalized = _normalize_brief(data)
         keys = (
-            "core_shift",
-            "strategic_upside",
-            "friction_risks",
+            "what_changed",
+            "who_benefits",
+            "compliance_hurdles",
             "scenario",
-            "permitted",
-            "not_permitted",
+            "allowed",
+            "not_allowed",
         )
-        if all(str(data.get(k) or "").strip() for k in keys):
-            return _humanize_brief({k: str(data[k]).strip() for k in keys})
+        if all(str(normalized.get(k) or "").strip() for k in keys):
+            return _humanize_brief(normalized)
     except Exception:
         return None
     return None
@@ -656,73 +706,72 @@ def _fallback_brief(jurisdiction, df_row, articles, is_weekly_fresh=True):
         )
     if lead:
         if is_weekly_fresh:
-            core_shift = lead
+            what_changed = lead
             if framework:
-                core_shift = f"{lead} {framework}."
+                what_changed = f"{lead} {framework}."
             if second:
-                core_shift = f"{core_shift} {second}"
+                what_changed = f"{what_changed} {second}"
         else:
-            core_shift = (
+            what_changed = (
                 f"No new regulatory publications landed in the past 7 days. "
                 f"The last recorded development ({latest_date}) was: {lead} "
                 "Those facts still govern licensing, custody, and onboarding until "
                 "a later supervisor notice supersedes them."
             )
             if second:
-                core_shift = f"{core_shift} {second}"
+                what_changed = f"{what_changed} {second}"
     elif framework:
-        core_shift = (
+        what_changed = (
             f"{framework}. No new supervisory publications surfaced in the seven-day "
             f"window for {clean_name}."
         )
     else:
-        core_shift = (
+        what_changed = (
             f"No live RSS summaries were retrieved for {clean_name} in this briefing "
             "window; monitor the official supervisor feed for the next cycle."
         )
 
     if lead and is_weekly_fresh:
-        strategic_upside = (
-            f"Market participants in {clean_name} can use this week's supervisory "
-            "publication to time licence applications or institutional product launches "
-            "against the stated instrument. Optional supervisor sandboxes remain testing "
-            "venues, not mandatory pre-clearance gates."
+        who_benefits = (
+            f"Licensed firms in {clean_name} can time licence applications or "
+            "institutional product launches against the named instrument in this "
+            "week's coverage. Optional supervisor sandboxes remain testing venues, "
+            "not mandatory pre-clearance gates."
         )
-        friction_risks = (
-            "Binding constraints are the capital, custody, AML, and timeline conditions "
-            "stated in the live coverage; delayed filings or incomplete reserve evidence "
-            "can freeze onboarding."
+        compliance_hurdles = (
+            "Capital, custody, AML, and filing timelines in the live coverage still "
+            "bind. Delayed filings or incomplete reserve evidence can freeze onboarding."
         )
     elif lead:
-        strategic_upside = (
+        who_benefits = (
             f"Until a later {clean_name} notice lands, firms should treat the last "
             f"recorded {latest_date} development as the current licensing perimeter "
             "for licence applications and institutional product launches. Optional "
             "sandbox testing does not replace a statutory licence."
         )
-        friction_risks = (
+        compliance_hurdles = (
             f"The {latest_date} coverage still sets capital, custody, AML, and "
             "timeline conditions. Delayed filings or incomplete reserve evidence can "
             "freeze onboarding even though no 7-day update issued."
         )
     else:
-        strategic_upside = (
+        who_benefits = (
             f"Until a fresh supervisory publication lands, licensed firms in {clean_name} "
             "should treat the standing framework as the only authorised perimeter."
         )
-        friction_risks = (
+        compliance_hurdles = (
             "Absence of a fresh 7-day notice does not relax existing licensing, capital, "
             "or custody obligations; unlicensed retail distribution remains high-risk."
         )
 
-    scenario, permitted, not_permitted = _use_case_scenario(jurisdiction)
+    scenario, allowed, not_allowed = _use_case_scenario(jurisdiction)
     return _humanize_brief({
-        "core_shift": core_shift,
-        "strategic_upside": strategic_upside,
-        "friction_risks": friction_risks,
+        "what_changed": what_changed,
+        "who_benefits": who_benefits,
+        "compliance_hurdles": compliance_hurdles,
         "scenario": scenario,
-        "permitted": permitted,
-        "not_permitted": not_permitted,
+        "allowed": allowed,
+        "not_allowed": not_allowed,
     })
 
 
@@ -737,10 +786,12 @@ def synthesize_weekly_brief(
         jurisdiction_name, row, articles, is_weekly_fresh=is_weekly_fresh
     )
     if gemini_brief:
-        return _humanize_brief(gemini_brief)
+        return _humanize_brief(_normalize_brief(gemini_brief))
     return _humanize_brief(
-        _fallback_brief(
-            jurisdiction_name, row, articles, is_weekly_fresh=is_weekly_fresh
+        _normalize_brief(
+            _fallback_brief(
+                jurisdiction_name, row, articles, is_weekly_fresh=is_weekly_fresh
+            )
         )
     )
 
@@ -756,32 +807,15 @@ if FPDF is not None:
 
     class RegionalBriefPDF(FPDF):
         def header(self):
-            return
+            self.set_font("Helvetica", "B", 7.5)
+            self.set_text_color(148, 163, 184)
+            self.set_xy(15, 8)
+            self.cell(180, 5, _latin1_safe(PDF_WATERMARK_TEXT), align="R")
+            self.set_text_color(0, 0, 0)
+            self.set_xy(self.l_margin, self.t_margin)
 
         def footer(self):
-            x, y = self.get_x(), self.get_y()
-            self.set_font("Helvetica", "B", 20)
-            self.set_text_color(230, 234, 240)
-            try:
-                with self.rotation(angle=35, x=105, y=148):
-                    self.set_xy(10, 143)
-                    self.cell(
-                        190,
-                        10,
-                        _latin1_safe(PDF_WATERMARK_TEXT),
-                        align="C",
-                    )
-            except TypeError:
-                with self.rotation(35, 105, 148):
-                    self.set_xy(10, 143)
-                    self.cell(
-                        190,
-                        10,
-                        _latin1_safe(PDF_WATERMARK_TEXT),
-                        align="C",
-                    )
-            self.set_xy(x, y)
-            self.set_y(-15)
+            self.set_y(-14)
             self.set_x(self.l_margin)
             self.set_font("helvetica", "I", 7)
             self.set_text_color(100, 100, 100)
@@ -793,22 +827,27 @@ else:
     RegionalBriefPDF = None
 
 
-def _pdf_callout(pdf, heading, body, fill_rgb, border_rgb, title_rgb):
-    pdf.set_fill_color(*fill_rgb)
-    pdf.set_draw_color(*border_rgb)
+def _pdf_outlined_block(pdf, x, width, heading, body, heading_rgb=(15, 23, 42)):
+    start_y = pdf.get_y()
+    pdf.set_xy(x, start_y)
     pdf.set_font("helvetica", "B", 11)
-    pdf.set_text_color(*title_rgb)
+    pdf.set_text_color(*heading_rgb)
     pdf.multi_cell(
-        0, 7, _latin1_safe(heading),
-        border="LTR", fill=True, new_x="LMARGIN", new_y="NEXT",
+        width, 5.5, _latin1_safe(heading),
+        new_x="LMARGIN", new_y="NEXT",
     )
+    pdf.set_x(x)
     pdf.set_font("helvetica", "", 10)
     pdf.set_text_color(51, 65, 85)
     pdf.multi_cell(
-        0, 5, _latin1_safe(body),
-        border="LBR", fill=True, new_x="LMARGIN", new_y="NEXT",
+        width, 5.5, _latin1_safe(body),
+        new_x="LMARGIN", new_y="NEXT",
     )
-    pdf.ln(3)
+    end_y = pdf.get_y()
+    pdf.set_draw_color(148, 163, 184)
+    pdf.rect(x, start_y, width, max(end_y - start_y, 8), style="D")
+    pdf.set_y(end_y + 4)
+    return end_y
 
 
 def build_regional_brief_pdf(
@@ -825,14 +864,15 @@ def build_regional_brief_pdf(
     try:
         pdf = RegionalBriefPDF(orientation="P", unit="mm", format="A4")
         pdf.core_fonts_encoding = "cp1252"
-        pdf.set_margins(15, 15, 15)
+        pdf.set_margins(15, 18, 15)
         pdf.set_auto_page_break(auto=True, margin=22)
         pdf.add_page()
+        pdf.set_xy(pdf.l_margin, pdf.t_margin)
 
         pdf.set_text_color(15, 23, 42)
         pdf.set_font("helvetica", "B", 16)
         pdf.multi_cell(
-            0, 8, _latin1_safe(f"Weekly Regional Fintech Brief: {jurisdiction}"),
+            180, 8, _latin1_safe(f"Weekly Regional Fintech Brief: {jurisdiction}"),
             new_x="LMARGIN", new_y="NEXT",
         )
         pdf.set_font("helvetica", "", 10)
@@ -840,7 +880,7 @@ def build_regional_brief_pdf(
         subtitle = f"Reviewed {review_date}"
         if tier_label:
             subtitle += f" | {tier_label}"
-        pdf.multi_cell(0, 5, _latin1_safe(subtitle), new_x="LMARGIN", new_y="NEXT")
+        pdf.multi_cell(180, 5, _latin1_safe(subtitle), new_x="LMARGIN", new_y="NEXT")
         if not is_weekly_fresh:
             latest_date = "undated"
             if articles:
@@ -850,19 +890,22 @@ def build_regional_brief_pdf(
                     or "undated"
                 )
             pdf.ln(2)
-            pdf.set_fill_color(255, 247, 237)
-            pdf.set_draw_color(253, 186, 116)
+            start_y = pdf.get_y()
             pdf.set_text_color(154, 52, 18)
             pdf.set_font("helvetica", "", 9)
             pdf.multi_cell(
-                0, 5, _latin1_safe(historical_status_banner(latest_date)),
-                border=1, fill=True, new_x="LMARGIN", new_y="NEXT",
+                180, 5.5, _latin1_safe(historical_status_banner(latest_date)),
+                new_x="LMARGIN", new_y="NEXT",
             )
+            end_y = pdf.get_y()
+            pdf.set_draw_color(253, 186, 116)
+            pdf.rect(15, start_y, 180, max(end_y - start_y, 8), style="D")
+            pdf.set_y(end_y + 4)
         pdf.ln(3)
 
         pdf.set_font("helvetica", "B", 11)
         pdf.set_text_color(15, 23, 42)
-        pdf.multi_cell(0, 6, _latin1_safe("Live RSS Sources"), new_x="LMARGIN", new_y="NEXT")
+        pdf.multi_cell(180, 6, _latin1_safe("Live RSS Sources"), new_x="LMARGIN", new_y="NEXT")
         pdf.set_font("helvetica", "", 9)
         for article in articles:
             meta = str(article.get("source_meta") or "").strip()
@@ -877,71 +920,53 @@ def build_regional_brief_pdf(
             link = str(article.get("link") or "").strip()
             pdf.set_text_color(37, 99, 235)
             pdf.multi_cell(
-                0, 5, _latin1_safe(line),
+                180, 5, _latin1_safe(line),
                 link=link if link.startswith("http") else None,
                 new_x="LMARGIN", new_y="NEXT",
             )
         pdf.ln(2)
 
-        for heading, body, fill_rgb, border_rgb, title_rgb in (
-            ("Core Regulatory Shift", brief["core_shift"],
-             (241, 245, 249), (226, 232, 240), (15, 23, 42)),
-            ("Strategic Upside", brief["strategic_upside"],
-             (240, 253, 244), (187, 247, 208), (22, 101, 52)),
-            ("Key Friction & Regulatory Risks", brief["friction_risks"],
-             (254, 242, 242), (254, 202, 202), (153, 27, 27)),
-        ):
-            _pdf_callout(pdf, heading, body, fill_rgb, border_rgb, title_rgb)
-
-        fill_rgb, border_rgb, title_rgb = (238, 242, 255), (199, 210, 254), (55, 48, 163)
-        pdf.set_fill_color(*fill_rgb)
-        pdf.set_draw_color(*border_rgb)
-        pdf.set_font("helvetica", "B", 11)
-        pdf.set_text_color(*title_rgb)
-        pdf.multi_cell(
-            0, 7, _latin1_safe("Applied Boundary Test: Permitted vs. Prohibited"),
-            border="LTR", fill=True, new_x="LMARGIN", new_y="NEXT",
+        brief = _normalize_brief(brief)
+        _pdf_outlined_block(pdf, 15, 180, "What Changed", brief["what_changed"], (15, 23, 42))
+        _pdf_outlined_block(pdf, 15, 180, "Who Benefits & How", brief["who_benefits"], (22, 101, 52))
+        _pdf_outlined_block(
+            pdf, 15, 180, "Compliance Hurdles & Risks", brief["compliance_hurdles"], (153, 27, 27)
         )
-        pdf.set_font("helvetica", "", 10)
+        _pdf_outlined_block(
+            pdf,
+            15,
+            180,
+            "In Practice: Allowed vs. Not Allowed",
+            "Scenario: " + brief["scenario"],
+            (55, 48, 163),
+        )
+
+        cols_top_y = pdf.get_y()
+        pdf.set_xy(15, cols_top_y)
+        pdf.set_font("helvetica", "B", 10)
+        pdf.set_text_color(22, 101, 52)
+        pdf.multi_cell(86, 5.5, _latin1_safe("Allowed"), new_x="LMARGIN", new_y="NEXT")
+        pdf.set_xy(15, pdf.get_y())
+        pdf.set_font("helvetica", "", 9)
         pdf.set_text_color(51, 65, 85)
-        pdf.multi_cell(
-            0, 5, _latin1_safe("Scenario: " + brief["scenario"]),
-            border="LR", fill=True, new_x="LMARGIN", new_y="NEXT",
-        )
+        pdf.multi_cell(86, 5.5, _latin1_safe(brief["allowed"]), new_x="LMARGIN", new_y="NEXT")
+        left_bottom = pdf.get_y()
 
-        left_x = pdf.l_margin
-        col_w = 86
-        gutter = 8
-        row_top_y = pdf.get_y()
+        pdf.set_xy(109, cols_top_y)
+        pdf.set_font("helvetica", "B", 10)
+        pdf.set_text_color(153, 27, 27)
+        pdf.multi_cell(86, 5.5, _latin1_safe("Not Allowed"), new_x="LMARGIN", new_y="NEXT")
+        pdf.set_xy(109, pdf.get_y())
+        pdf.set_font("helvetica", "", 9)
+        pdf.set_text_color(51, 65, 85)
+        pdf.multi_cell(86, 5.5, _latin1_safe(brief["not_allowed"]), new_x="LMARGIN", new_y="NEXT")
+        right_bottom = pdf.get_y()
 
-        def _boundary_column(x_pos, heading, body, heading_rgb):
-            pdf.set_xy(x_pos, row_top_y)
-            pdf.set_font("helvetica", "B", 10)
-            pdf.set_text_color(*heading_rgb)
-            pdf.multi_cell(
-                col_w, 6, _latin1_safe(heading),
-                border="LTR", fill=True, new_x="LMARGIN", new_y="NEXT",
-            )
-            pdf.set_xy(x_pos, pdf.get_y())
-            pdf.set_font("helvetica", "", 9)
-            pdf.set_text_color(51, 65, 85)
-            pdf.multi_cell(
-                col_w, 5, _latin1_safe(body),
-                border="LBR", fill=True, new_x="LMARGIN", new_y="NEXT",
-            )
-            return pdf.get_y()
-
-        left_end_y = _boundary_column(
-            left_x, "Permitted (Green Light)", brief["permitted"], (22, 101, 52)
-        )
-        pdf.set_xy(left_x + col_w + gutter, row_top_y)
-        right_end_y = _boundary_column(
-            left_x + col_w + gutter,
-            "Not Permitted (Red Line)",
-            brief["not_permitted"],
-            (153, 27, 27),
-        )
-        pdf.set_y(max(left_end_y, right_end_y) + 6)
+        bottom = max(left_bottom, right_bottom)
+        pdf.set_draw_color(148, 163, 184)
+        pdf.rect(15, cols_top_y, 86, max(bottom - cols_top_y, 8), style="D")
+        pdf.rect(109, cols_top_y, 86, max(bottom - cols_top_y, 8), style="D")
+        pdf.set_y(bottom + 5)
         return bytes(pdf.output())
     except Exception:
         return None
